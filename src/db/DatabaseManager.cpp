@@ -64,6 +64,8 @@ namespace smartnas
 
                 "CREATE INDEX IF NOT EXISTS idx_files_owner_directory_deleted "
                 "ON files(owner, directory, deleted);"
+                "CREATE INDEX IF NOT EXISTS idx_files_directory_page "
+                "ON files(owner, directory, deleted, upload_time DESC, id ASC);"
                 "CREATE INDEX IF NOT EXISTS idx_files_owner_hash_deleted "
                 "ON files(owner, file_hash, deleted);"
                 "CREATE INDEX IF NOT EXISTS idx_files_owner_deleted_time "

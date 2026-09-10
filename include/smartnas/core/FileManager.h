@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <mutex>
 
 namespace smartnas
 {
@@ -9,6 +10,8 @@ namespace smartnas
         class FileManager
         {
         public:
+            static std::mutex &content_mutex(const std::string &hash);
+            static bool publish_file(const std::string &temporary, const std::string &final_name);
             // 静态方法：负责将内存中的二进制数据写入到指定的磁盘路径
             // 返回值：bool 代表是否写入成功
             // 参数 filename: 文件名 (例如 "test.txt")

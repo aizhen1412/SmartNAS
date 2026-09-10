@@ -93,6 +93,7 @@ namespace smartnas
             size_t size;
             req->get_parsed_body(&body, &size);
             std::string file_hash = smartnas::utils::HashUtil::sha256(body, size);
+            std::lock_guard<std::mutex> content_lock(core::FileManager::content_mutex(file_hash));
             auto &db = smartnas::db::DatabaseManager::get_instance();
 
             std::string status_msg;
@@ -115,7 +116,9 @@ namespace smartnas
             {
                 // 哈希不存在，真实写磁盘
                 std::string filename = file_hash + ".bin";
-                if (smartnas::core::FileManager::save_file(filename, body, size))
+                const std::string temporary = file_hash + ".upload.tmp";
+                if (smartnas::core::FileManager::save_file(temporary, body, size) &&
+                    core::FileManager::publish_file(temporary, filename))
                 {
                     status_msg = "New file saved and indexed.";
                     should_save_metadata = true;
@@ -142,7 +145,12 @@ namespace smartnas
                 meta.directory = directory;
                 // 摘要由外部服务通过独立 API 写入，上传路径不依赖额外服务。
                 meta.summary = "";
-                db.save_file_metadata(meta);
+                if (!db.save_file_metadata(meta))
+                {
+                    resp->set_status_code("500");
+                    resp->append_output_body("{\"error\":\"Metadata commit failed; retry upload\"}");
+                    return;
+                }
             }
 
             // 4. 返回响应
@@ -232,6 +240,7 @@ namespace smartnas
                     return;
                 }
             }
+            std::lock_guard<std::mutex> content_lock(core::FileManager::content_mutex(hash_str));
             auto &db = db::DatabaseManager::get_instance();
 
             if (db.exists(hash_str))
@@ -302,6 +311,7 @@ namespace smartnas
 
             if (is_sha256_hex(hash) && !index_str.empty())
             {
+                std::lock_guard<std::mutex> content_lock(core::FileManager::content_mutex(hash));
                 int chunk_index = -1;
                 try
                 {
@@ -426,7 +436,15 @@ namespace smartnas
                 return;
             }
 
+            std::lock_guard<std::mutex> content_lock(core::FileManager::content_mutex(hash));
             auto &db = db::DatabaseManager::get_instance();
+            core::FileMetadata stored;
+            if (db.get_file_metadata(hash, stored) && stored.file_size != expected_size)
+            {
+                resp->set_status_code("400");
+                resp->append_output_body("{\"error\":\"Existing file size mismatch\"}");
+                return;
+            }
             std::string status_msg;
             bool should_save_metadata = false;
 
@@ -461,7 +479,7 @@ namespace smartnas
                     resp->add_header_pair("Content-Type", "application/json");
                     return;
                 }
-                std::string final_filename = hash + ".bin";
+                std::string final_filename = chunk_storage_id(username, hash) + ".merge.tmp";
                 std::string actual_hash;
                 size_t actual_size = 0;
                 const std::string temp_id = chunk_storage_id(username, hash);
@@ -487,6 +505,8 @@ namespace smartnas
                 if (actual_hash.empty() || actual_hash != hash)
                 {
                     core::FileManager::delete_file(final_filename);
+                    // Same-sized corrupt chunks would otherwise be resumed forever.
+                    core::FileManager::delete_chunks(temp_id, total_chunks);
                     resp->set_status_code("400");
                     std::string error = "{\"error\":\"Hash verification failed\",\"expected\":\"" + hash +
                                         "\",\"actual\":\"" + actual_hash + "\"}";
@@ -495,10 +515,11 @@ namespace smartnas
                     return;
                 }
 
-                core::FileManager::delete_chunks(temp_id, total_chunks);
+                if (!core::FileManager::publish_file(final_filename, hash + ".bin"))
                 {
-                    std::lock_guard<std::mutex> lock(upload_sessions_mutex);
-                    upload_sessions.erase(upload_session_key(username, hash));
+                    resp->set_status_code("500");
+                    resp->append_output_body("{\"error\":\"Atomic publish failed; retry upload\"}");
+                    return;
                 }
                 status_msg = "File merged and indexed.";
                 should_save_metadata = true;
@@ -517,9 +538,20 @@ namespace smartnas
 
                 // 摘要由外部服务通过独立 API 写入，上传路径不依赖额外服务。
                 meta.summary = "";
-                db.save_file_metadata(meta);
+                if (!db.save_file_metadata(meta))
+                {
+                    resp->set_status_code("500");
+                    resp->append_output_body("{\"error\":\"Metadata commit failed; retry upload\"}");
+                    return;
+                }
             }
 
+            // Keep resumable chunks until both publication and metadata commit succeed.
+            core::FileManager::delete_chunks(chunk_storage_id(username, hash), total_chunks);
+            {
+                std::lock_guard<std::mutex> lock(upload_sessions_mutex);
+                upload_sessions.erase(upload_session_key(username, hash));
+            }
             std::string res_json = "{\"status\":\"success\",\"message\":\"" + status_msg + "\"}";
             resp->add_header_pair("Content-Type", "application/json");
             resp->append_output_body(res_json.c_str(), res_json.size());

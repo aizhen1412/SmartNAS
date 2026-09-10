@@ -48,7 +48,7 @@ namespace smartnas
         bool DatabaseManager::get_user_file_metadata(const std::string &username, const std::string &hash, core::FileMetadata &out_meta)
         {
             std::lock_guard<std::mutex> lock(mtx_);
-            std::string sql = "SELECT file_name, file_size, storage_path, upload_time, owner, summary, tags, directory, deleted, deleted_time FROM files WHERE file_hash = ? AND owner = ? LIMIT 1;";
+            std::string sql = "SELECT file_name, file_size, storage_path, upload_time, owner, summary, tags, directory, deleted, deleted_time FROM files WHERE file_hash = ? AND owner = ? ORDER BY deleted ASC, id DESC LIMIT 1;";
             sqlite3_stmt *stmt;
             bool found = false;
             if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)

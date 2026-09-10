@@ -83,7 +83,7 @@ namespace smartnas
                 resp->add_header_pair("Access-Control-Allow-Origin", origin);
                 resp->add_header_pair("Vary", "Origin");
             }
-            resp->add_header_pair("Access-Control-Allow-Headers", "Authorization, Content-Type, User, Password, File-Name, File-Hash, Chunk-Index, Total-Chunks, File-Size");
+            resp->add_header_pair("Access-Control-Allow-Headers", "Authorization, Content-Type, User, Password, File-Name, File-Hash, Chunk-Index, Total-Chunks, File-Size, Directory, Range");
             resp->add_header_pair("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS");
             std::string method = req->get_method();
             if (method == "OPTIONS")
@@ -131,11 +131,15 @@ namespace smartnas
             {
                 handle_upload_merge(server_task);
             }
+            else if (uri.rfind("/api/transfer-ticket?", 0) == 0 && method == "POST")
+            {
+                handle_transfer_ticket(server_task);
+            }
             else if (uri.rfind("/download", 0) == 0 && (method == "GET" || method == "HEAD"))
             {
                 handle_download(server_task);
             }
-            else if (uri.rfind("/api/preview", 0) == 0 && method == "GET")
+            else if (uri.rfind("/api/preview", 0) == 0 && (method == "GET" || method == "HEAD"))
             {
                 handle_preview(server_task);
             }
@@ -146,6 +150,10 @@ namespace smartnas
             else if (uri == "/login" && method == "POST")
             {
                 handle_login(server_task);
+            }
+            else if (uri.rfind("/api/file-info?", 0) == 0 && method == "GET")
+            {
+                handle_file_info(server_task);
             }
             else if (uri.rfind("/api/list", 0) == 0 && method == "GET")
             {

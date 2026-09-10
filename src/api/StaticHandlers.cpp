@@ -96,6 +96,7 @@ namespace smartnas
                 {"/assets/js/core.js", {config.web_path("js/core.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/js/files.js", {config.web_path("js/files.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/js/upload.js", {config.web_path("js/upload.js").string(), "application/javascript; charset=utf-8"}},
+                {"/assets/js/hash-worker.js", {config.web_path("js/hash-worker.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/js/operations.js", {config.web_path("js/operations.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/js/file-qa.js", {config.web_path("js/file-qa.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/js/chat.js", {config.web_path("js/chat.js").string(), "application/javascript; charset=utf-8"}},

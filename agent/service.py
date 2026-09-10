@@ -59,6 +59,8 @@ from .retrieval_service import RetrievalFilters, search_documents
 from .schemas import ChatRequest, FileQuestionRequest, IndexRebuildRequest, RagQueryRequest, SummarizeRequest
 from .sse import sse_event, sse_response
 from .task_store import TaskStore
+from .schemas import BackgroundControlRequest
+from .resource_control import set_background_owner, wait_background, background_status, set_background_paused
 
 try:
     from markitdown import MarkItDown
@@ -208,6 +210,7 @@ class TaskCancelled(Exception):
     pass
 
 def check_task_cancel(cancel_event: Optional[threading.Event]) -> None:
+    wait_background()
     if cancel_event and cancel_event.is_set():
         raise TaskCancelled("任务已取消")
 
@@ -457,6 +460,7 @@ def set_summary_task(task_id: str, **updates):
 def summary_task_worker(task_id: str, file_hash: str, token: str, force: bool):
     cancel_event = task_cancel_events.setdefault(task_id, threading.Event())
     owner = summary_tasks.get(task_id, {}).get("owner", "unknown")
+    set_background_owner(owner, cancel_event)
     started_at = time.time()
     set_summary_task(task_id, status="running", message="正在生成摘要和标签")
     audit_event(owner, "summary_task", "running", task_id=task_id, file_hash=file_hash, force=force)
@@ -485,6 +489,7 @@ def summary_task_worker(task_id: str, file_hash: str, token: str, force: bool):
             error=str(exc), exception_type=type(exc).__name__,
         )
     finally:
+        set_background_owner()
         task_cancel_events.pop(task_id, None)
 
 def enqueue_summary(file_hash: str, token: str, force: bool = False):
@@ -562,6 +567,7 @@ def rebuild_indexes(token: str, force: bool = False, file_hash: Optional[str] = 
     indexed = []
     failed = []
     for target in targets:
+        wait_background()
         current_hash = target.get("hash", "")
         if not current_hash:
             continue
@@ -597,6 +603,8 @@ def set_index_task(task_id: str, **updates):
             persist_index_task(index_tasks[task_id])
 
 def index_task_worker(task_id: str, token: str, owner: str, force: bool, file_hash: Optional[str], include_keyword: bool):
+    set_background_owner(owner)
+    wait_background()
     started_at = time.time()
     set_index_task(task_id, status="running", message="正在重建索引")
     audit_event(owner, "index_rebuild_task", "running", task_id=task_id, file_hash=file_hash, force=force)
@@ -622,6 +630,9 @@ def index_task_worker(task_id: str, token: str, owner: str, force: bool, file_ha
             duration_ms=round((time.time() - started_at) * 1000),
             error=str(detail),
         )
+
+    finally:
+        set_background_owner()
 
 def enqueue_index_rebuild(token: str, owner: str, force: bool = False, file_hash: Optional[str] = None, include_keyword: bool = True):
     task_id = uuid.uuid4().hex
@@ -656,6 +667,18 @@ def enqueue_index_rebuild(token: str, owner: str, force: bool = False, file_hash
     return index_tasks[task_id]
 
 init_task_store()
+
+@app.get("/api/agent/background")
+async def background_status_endpoint(authorization: Optional[str] = Header(None)):
+    owner = await run_in_threadpool(get_user_identity, require_bearer_token(authorization))
+    return background_status(owner)
+
+@app.post("/api/agent/background")
+async def background_control_endpoint(request: BackgroundControlRequest, authorization: Optional[str] = Header(None)):
+    owner = await run_in_threadpool(get_user_identity, require_bearer_token(authorization))
+    result = set_background_paused(owner, request.paused)
+    audit_event(owner, "background_control", "success", **result)
+    return result
 
 @app.get("/api/agent/health")
 async def health():

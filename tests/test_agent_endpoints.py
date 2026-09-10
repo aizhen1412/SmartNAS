@@ -74,6 +74,18 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(error.exception.status_code, 401)
             answer.assert_not_called()
 
+    async def test_background_control_is_user_scoped(self):
+        service = self.service
+        try:
+            with patch.object(service, "get_user_identity", return_value="alice"):
+                result = await service.background_control_endpoint(
+                    service.BackgroundControlRequest(paused=True), "Bearer alice")
+                self.assertEqual(result, {"paused": True})
+            with patch.object(service, "get_user_identity", return_value="bob"):
+                self.assertEqual(await service.background_status_endpoint("Bearer bob"), {"paused": False})
+        finally:
+            service.set_background_paused("alice", False)
+
     async def test_short_file_qa_verifies_fulltext(self):
         service = self.service
         with patch.object(service, "get_user_identity", return_value="alice"), patch.object(

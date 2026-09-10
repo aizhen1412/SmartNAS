@@ -58,6 +58,8 @@ Agent 默认通过 `http://127.0.0.1:8080` 访问 Core。
 | `SMARTNAS_CACHE_DIR` | `var/cache/markdown` | Markdown 缓存目录 |
 | `SMARTNAS_VECTOR_DIR` | `var/cache/vector` | 向量数据和 FAISS 索引目录 |
 | `SMARTNAS_EMBEDDING_MODEL` | `BAAI/bge-small-zh-v1.5` | Embedding 模型 |
+| `SMARTNAS_EMBEDDING_THREADS` | `2` | 本地模型 CPU 线程数 |
+| `SMARTNAS_EMBEDDING_BATCH_SIZE` | `8` | Embedding 批大小；批间可暂停后台任务 |
 | `SMARTNAS_RAG_CHUNK_CHARS` | `900` | RAG 文本块长度 |
 | `SMARTNAS_RAG_CHUNK_OVERLAP` | `120` | RAG 分块重叠长度 |
 | `SMARTNAS_RAG_TOP_K` | `6` | 默认召回数量 |
@@ -173,6 +175,8 @@ Web UI 在登录后会自动扫描并补齐缺失摘要；文件上传、恢复�
 - 查询前会对照 Core 当前文件列表，移除已删除文件的块并同步重命名后的文件名。
 
 ## 7. 后台任务与审计
+
+`GET /api/agent/background` 返回当前用户 `paused` 状态；`POST /api/agent/background` 接受 `{"paused":true}` 或 `false`。Web 侧栏可切换。暂停是协作式的，只影响当前用户后台摘要/索引，在阶段或 embedding 批次边界等待；不抢占正在执行的转换或模型请求，不阻止前台问答。状态保存在内存，重启后恢复默认未暂停。默认单 worker 下，已暂停的任务可能占住 worker 并使后续任务等待，适用于个人 NAS 而非多租户调度。
 
 摘要任务使用单工作线程执行，避免多个文档转换和本地 embedding 同时挤占内存。相同用户、相同文件的待处理任务会去重。任务状态包括：
 

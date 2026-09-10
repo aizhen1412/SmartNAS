@@ -17,6 +17,28 @@ namespace smartnas
 {
     namespace core
     {
+        std::mutex &FileManager::content_mutex(const std::string &hash)
+        {
+            static std::array<std::mutex, 256> locks;
+            return locks[std::hash<std::string>{}(hash) % locks.size()];
+        }
+
+        bool FileManager::publish_file(const std::string &temporary, const std::string &final_name)
+        {
+            const auto &config = smartnas::config::AppConfig::get_instance();
+            const auto from = config.data_path(temporary);
+            const auto to = config.data_path(final_name);
+            const int fd = open(from.c_str(), O_RDONLY);
+            if (fd < 0) return false;
+            const bool synced = fsync(fd) == 0;
+            close(fd);
+            if (!synced || rename(from.c_str(), to.c_str()) != 0) return false;
+            const int dir = open(config.data_dir().c_str(), O_RDONLY | O_DIRECTORY);
+            if (dir < 0) return false;
+            const bool durable = fsync(dir) == 0;
+            close(dir);
+            return durable;
+        }
 
         bool FileManager::save_file(const std::string &filename, const void *data, size_t size)
         {
@@ -41,6 +63,8 @@ namespace smartnas
 
             // 5. 关闭文件流，释放系统资源
             outfile.close();
+
+            if (!outfile) return false;
 
             std::cout << "[FileManager] 成功保存文件: " << filepath << " (" << size << " bytes)" << std::endl;
             return true;
@@ -88,7 +112,8 @@ namespace smartnas
             }
 
             std::string filepath = smartnas::config::AppConfig::get_instance().data_path(hash + "_chunk_" + std::to_string(chunk_index)).string();
-            std::ofstream outfile(filepath, std::ios::binary | std::ios::trunc);
+            const std::string temporary = filepath + ".tmp";
+            std::ofstream outfile(temporary, std::ios::binary | std::ios::trunc);
             if (!outfile.is_open())
             {
                 std::cerr << "[FileManager] 无法写入分片: " << filepath << std::endl;
@@ -99,9 +124,10 @@ namespace smartnas
             if (!outfile)
             {
                 std::cerr << "[FileManager] 分片写入不完整: " << filepath << std::endl;
+                std::remove(temporary.c_str());
                 return false;
             }
-            return true;
+            return std::rename(temporary.c_str(), filepath.c_str()) == 0;
         }
 
         bool FileManager::chunk_exists(const std::string &hash, int chunk_index)

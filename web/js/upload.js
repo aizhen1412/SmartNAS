@@ -1,101 +1,121 @@
+        let activeUpload = null;
+
+        function cancelUpload() { activeUpload?.abort(); }
+
+        function hashInWorker(file, signal, progress) {
+            return new Promise((resolve, reject) => {
+                const worker = new Worker('/assets/js/hash-worker.js');
+                const finish = (error, hash) => {
+                    worker.terminate();
+                    signal.removeEventListener('abort', cancel);
+                    error ? reject(error) : resolve(hash);
+                };
+                const cancel = () => finish(new DOMException('Upload cancelled', 'AbortError'));
+                signal.addEventListener('abort', cancel, {once: true});
+                if (signal.aborted) { cancel(); return; }
+                worker.onerror = () => finish(new Error('文件校验线程失败'));
+                worker.onmessage = ({data}) => {
+                    if (data.error) finish(new Error(data.error));
+                    else if (data.hash) finish(null, data.hash);
+                    else progress(data.processed, data.total);
+                };
+                worker.postMessage({file});
+            });
+        }
+
+        function uploadDelay(ms, signal) {
+            return new Promise((resolve, reject) => {
+                const abort = () => { clearTimeout(timer); reject(new DOMException('Cancelled', 'AbortError')); };
+                const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, ms);
+                signal.addEventListener('abort', abort, {once: true});
+                if (signal.aborted) abort();
+            });
+        }
+
+        async function uploadRequest(url, options, stage) {
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    const response = await fetch(url, options);
+                    const retryable = response.status === 429 || response.status >= 500;
+                    try { return await readUploadResponse(response, stage); }
+                    catch (error) { error.retryable = retryable; throw error; }
+                } catch (error) {
+                    if (options.signal.aborted || error.name === 'AbortError' ||
+                        error.retryable === false || attempt >= 2) throw error;
+                    await uploadDelay(500 * (2 ** attempt), options.signal);
+                }
+            }
+        }
+
         async function uploadFile(input) {
             const token = getAuthToken();
-            if (!token) { showToast("请先登录", true); return; }
-
+            if (!token) { showToast('请先登录', true); return; }
+            if (activeUpload) { showToast('请先完成或取消当前上传', true); return; }
             const file = input.files[0];
             if (!file) return;
-
-            const originalName = encodeURIComponent(file.name);
-            const CHUNK_SIZE = runtimeConfig.uploadChunkSize;
-            const UPLOAD_CONCURRENCY = runtimeConfig.uploadConcurrency;
-            const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
-
-            showToast("正在计算文件校验和...", false);
-
+            const controller = new AbortController();
+            activeUpload = controller;
+            const signal = controller.signal;
+            input.disabled = true;
+            const panel = document.getElementById('upload-progress');
+            const label = document.getElementById('upload-status');
+            panel.hidden = false;
+            const status = text => { label.textContent = text; };
+            const chunkSize = runtimeConfig.uploadChunkSize;
+            const concurrency = Math.max(1, Math.min(8, runtimeConfig.uploadConcurrency));
+            const total = Math.ceil(file.size / chunkSize);
+            const directory = window.SmartNASState.currentDirectory;
+            const auth = {Authorization: `Bearer ${token}`};
+            let workers = [];
             try {
-                const fileHash = await calculateFileHash(file, (processed, total) => {
-                    const percent = total === 0 ? 100 : Math.floor(processed * 100 / total);
-                    showToast(`正在计算文件校验和 ${percent}%...`, false);
+                const hash = await hashInWorker(file, signal, (done, bytes) => {
+                    status(`校验 ${bytes ? Math.floor(done / bytes * 100) : 100}%`);
                 });
-
-                showToast("正在校验文件状态...", false);
-
-                // 1. 初始化上传：检查是否秒传，或需要哪些分片
-                const initRes = await fetch(
-                    `${API_BASE}/api/upload/init?hash=${fileHash}&total=${totalChunks}&size=${file.size}&chunkSize=${CHUNK_SIZE}`,
-                    {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                    }
-                );
-                const initData = await readUploadResponse(initRes, "校验文件状态");
-
-                if (initData.status === "exists") { // 秒传逻辑由合并接口处理或在此截断
-                    // 秒传可以直接调用 merge 让后端处理元数据
-                    const instantMergeRes = await fetch(`${API_BASE}/api/upload/merge`, {
-                        method: 'POST',
-                        headers: {
-                            'Authorization': `Bearer ${token}`, 'File-Name': originalName,
-                            'File-Hash': fileHash, 'Total-Chunks': totalChunks, 'File-Size': file.size,
-                            'Directory': encodeURIComponent(window.SmartNASState.currentDirectory)
-                        }
-                    });
-                    await readUploadResponse(instantMergeRes, "创建秒传记录");
-                    showToast("上传结果: Hit! Seconds-Transfer success.");
-                    fetchFileList();
-                    if (isSummarizableFile(file.name)) startSummarizeByHash(fileHash, { silent: true });
-                    input.value = '';
-                    return;
-                }
-
-                // 2. 上传缺失的分片
-                const missingChunks = initData.missing || [];
-                let nextChunk = 0;
-                let completedChunks = 0;
-                const uploadWorker = async () => {
-                    while (nextChunk < missingChunks.length) {
-                        const listIndex = nextChunk++;
-                        const chunkIndex = missingChunks[listIndex];
-                        const start = chunkIndex * CHUNK_SIZE;
-                        const end = Math.min(start + CHUNK_SIZE, file.size);
-                        const chunkRes = await fetch(`${API_BASE}/api/upload/chunk`, {
-                            method: 'POST',
-                            headers: {
-                                'File-Hash': fileHash,
-                                'Chunk-Index': chunkIndex,
-                                'Authorization': `Bearer ${token}`
-                            },
-                            body: file.slice(start, end)
-                        });
-                        await readUploadResponse(chunkRes, `上传分片 ${chunkIndex + 1}`);
-                        completedChunks++;
-                        showToast(`正在上传分片 ${completedChunks}/${missingChunks.length}...`);
+                status('检查断点与秒传…');
+                const init = await uploadRequest(`${API_BASE}/api/upload/init?${new URLSearchParams({
+                    hash, total, size: file.size, chunkSize
+                })}`, {headers: auth, signal}, '初始化上传');
+                const missing = init.status === 'exists' ? [] : (init.missing || []);
+                let next = 0;
+                let completedBytes = file.size - missing.reduce((sum, i) => sum + Math.min(chunkSize, file.size - i * chunkSize), 0);
+                const resumedBytes = completedBytes;
+                const started = performance.now();
+                const worker = async () => {
+                    while (next < missing.length) {
+                        signal.throwIfAborted();
+                        const index = missing[next++];
+                        const chunk = file.slice(index * chunkSize, Math.min((index + 1) * chunkSize, file.size));
+                        await uploadRequest(`${API_BASE}/api/upload/chunk`, {
+                            method: 'POST', signal,
+                            headers: {...auth, 'File-Hash': hash, 'Chunk-Index': index},
+                            body: chunk
+                        }, `分片 ${index + 1}`);
+                        completedBytes += chunk.size;
+                        const speed = (completedBytes - resumedBytes) / Math.max(0.001, (performance.now() - started) / 1000) / 1048576;
+                        status(`上传 ${file.size ? Math.floor(completedBytes / file.size * 100) : 100}% · ${speed.toFixed(1)} MiB/s`);
                     }
                 };
-                await Promise.all(Array.from(
-                    { length: Math.min(UPLOAD_CONCURRENCY, missingChunks.length) },
-                    uploadWorker
-                ));
-
-                showToast("合并文件...");
-
-                // 3. 通知后端合并分片
-                const mergeRes = await fetch(`${API_BASE}/api/upload/merge`, {
-                    method: 'POST',
-                    headers: {
-                        'Authorization': `Bearer ${token}`, 'File-Name': originalName,
-                        'File-Hash': fileHash, 'Total-Chunks': totalChunks, 'File-Size': file.size,
-                        'Directory': encodeURIComponent(window.SmartNASState.currentDirectory)
-                    }
-                });
-                const mergeData = await readUploadResponse(mergeRes, "合并文件");
-                showToast("上传结果: " + mergeData.message);
+                workers = Array.from({length: Math.min(concurrency, missing.length)}, worker);
+                await Promise.all(workers);
+                status('合并、校验并提交…');
+                await uploadRequest(`${API_BASE}/api/upload/merge`, {
+                    method: 'POST', signal,
+                    headers: {...auth, 'File-Name': encodeURIComponent(file.name), 'File-Hash': hash,
+                        'Total-Chunks': total, 'File-Size': file.size, Directory: encodeURIComponent(directory)}
+                }, '提交文件');
+                showToast(init.status === 'exists' ? '秒传完成' : '上传完成');
                 fetchFileList();
-                if (isSummarizableFile(file.name)) startSummarizeByHash(fileHash, { silent: true });
-            } catch (e) {
-                console.error(e);
-                showToast(`上传过程出错: ${e.message || e}`, true);
+                if (isSummarizableFile(file.name)) startSummarizeByHash(hash, {silent: true});
+            } catch (error) {
+                const cancelled = signal.aborted;
+                controller.abort();
+                await Promise.allSettled(workers);
+                showToast(cancelled ? '上传已取消；重选同一文件可续传，已开始的服务端提交可能仍会完成' : `上传失败：${error.message}`, !cancelled);
             } finally {
+                activeUpload = null;
+                input.disabled = false;
                 input.value = '';
+                panel.hidden = true;
             }
         }
 

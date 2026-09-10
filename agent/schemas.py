@@ -8,6 +8,10 @@ class ChatRequest(BaseModel):
     prompt: str
 
 
+class BackgroundControlRequest(BaseModel):
+    paused: bool
+
+
 class SummarizeRequest(BaseModel):
     hash: str
     force: bool = False

@@ -30,6 +30,62 @@ namespace smartnas
     {
         using namespace detail;
 
+        void Router::handle_file_info(WFHttpTask *task)
+        {
+            auto *resp = task->get_resp();
+            const auto user = get_authenticated_user(task->get_req());
+            resp->add_header_pair("Content-Type", "application/json");
+            resp->add_header_pair("Cache-Control", "no-store");
+            if (user.empty()) { resp->set_status_code("401"); return; }
+            core::FileMetadata meta;
+            if (!db::DatabaseManager::get_instance().get_user_file_metadata(user,
+                get_query_value(task->get_req()->get_request_uri(), "hash"), meta) || meta.deleted)
+            { resp->set_status_code("404"); return; }
+            resp->append_output_body("{\"summary\":\"" + escape_json_string(meta.summary) + "\"}");
+        }
+
+        void Router::handle_transfer_ticket(WFHttpTask *task)
+        {
+            auto *resp = task->get_resp();
+            const auto user = get_authenticated_user(task->get_req());
+            const std::string uri = task->get_req()->get_request_uri();
+            const auto hash = get_query_value(uri, "hash");
+            const auto purpose = get_query_value(uri, "purpose");
+            resp->add_header_pair("Content-Type", "application/json");
+            resp->add_header_pair("Cache-Control", "no-store");
+            core::FileMetadata meta;
+            if (user.empty()) { resp->set_status_code("401"); return; }
+            if (!is_sha256_hex(hash) || (purpose != "download" && purpose != "preview"))
+            { resp->set_status_code("400"); return; }
+            if (!db::DatabaseManager::get_instance().get_user_file_metadata(user, hash, meta) || meta.deleted)
+            { resp->set_status_code("404"); return; }
+            const auto ticket = jwt::create().set_issuer("smartnas-transfer")
+                .set_issued_at(std::chrono::system_clock::now())
+                .set_expires_at(std::chrono::system_clock::now() + std::chrono::minutes(15))
+                .set_payload_claim("user", jwt::claim(user))
+                .set_payload_claim("hash", jwt::claim(hash))
+                .set_payload_claim("purpose", jwt::claim(purpose))
+                .sign(jwt::algorithm::hs256{jwt_secret()});
+            const std::string body = "{\"ticket\":\"" + ticket + "\",\"expiresIn\":900}";
+            resp->append_output_body(body);
+        }
+
+        std::string Router::transfer_user(protocol::HttpRequest *req, const std::string &hash, const std::string &purpose)
+        {
+            const auto user = get_authenticated_user(req);
+            if (!user.empty()) return user;
+            try
+            {
+                const auto decoded = jwt::decode(get_query_value(req->get_request_uri(), "ticket"));
+                jwt::verify().allow_algorithm(jwt::algorithm::hs256{jwt_secret()})
+                    .with_issuer("smartnas-transfer").verify(decoded);
+                if (decoded.get_payload_claim("hash").as_string() != hash ||
+                    decoded.get_payload_claim("purpose").as_string() != purpose) return "";
+                return decoded.get_payload_claim("user").as_string();
+            }
+            catch (...) { return ""; }
+        }
+
         void Router::handle_list_files(WFHttpTask *task)
         {
             auto *req = task->get_req();
@@ -44,6 +100,7 @@ namespace smartnas
             // 如果没传用户，返回空数组或报错
             if (username.empty())
             {
+                resp->set_status_code("401");
                 resp->append_output_body("[]", 2);
                 return;
             }
@@ -54,12 +111,23 @@ namespace smartnas
 
             // 3. 从数据库读取该用户的文件列表
             // 确保你的 DatabaseManager.cpp 里已经实现了 get_user_files
-            auto files = deleted ? db::DatabaseManager::get_instance().get_deleted_files(username)
-                                 : db::DatabaseManager::get_instance().get_user_files(username, directory);
+            int limit = 100, offset = 0;
+            try {
+                const auto l = get_query_value(uri, "limit"), o = get_query_value(uri, "offset");
+                if (!l.empty()) limit = std::stoi(l);
+                if (!o.empty()) offset = std::stoi(o);
+                if (limit < 1 || limit > 200 || offset < 0) throw std::invalid_argument("pagination");
+            } catch (...) { resp->set_status_code("400"); resp->append_output_body("{\"error\":\"Invalid pagination\"}"); return; }
+            long long total = 0, summaries = 0;
+            auto files = db::DatabaseManager::get_instance().get_file_page(username, directory, deleted,
+                get_query_value(uri, "q"), get_query_value(uri, "sort"), get_query_value(uri, "desc") != "0",
+                limit, offset, total, summaries);
             auto folders = db::DatabaseManager::get_instance().get_user_folders(username);
 
             // 4. 手动构造 JSON 字符串
-            std::string json = "{\"directory\":\"" + escape_json_string(directory) + "\",\"folders\":[";
+            std::string json = "{\"total\":" + std::to_string(total) + ",\"summaries\":" + std::to_string(summaries) +
+                ",\"offset\":" + std::to_string(offset) + ",\"limit\":" + std::to_string(limit) +
+                ",\"directory\":\"" + escape_json_string(directory) + "\",\"folders\":[";
             bool first_folder = true;
             if (!deleted)
             {
@@ -156,7 +224,7 @@ namespace smartnas
             auto *req = server_task->get_req();
             auto *resp = server_task->get_resp();
 
-            std::string current_user = get_authenticated_user(req);
+            std::string current_user = transfer_user(req, get_query_value(req->get_request_uri(), "hash"), "download");
             if (current_user.empty())
             {
                 resp->set_status_code("401");
@@ -181,7 +249,7 @@ namespace smartnas
             }
 
             smartnas::core::FileMetadata meta;
-            if (!smartnas::db::DatabaseManager::get_instance().get_user_file_metadata(current_user, hash, meta))
+            if (!smartnas::db::DatabaseManager::get_instance().get_user_file_metadata(current_user, hash, meta) || meta.deleted)
             {
                 resp->set_status_code("404");
                 resp->append_output_body("File not found in database");
@@ -197,7 +265,8 @@ namespace smartnas
             auto *resp = server_task->get_resp();
 
             // 1. 获取当前访问者（鉴权）
-            std::string current_user = get_authenticated_user(req);
+            std::string current_user = transfer_user(req, get_query_value(req->get_request_uri(), "hash"), "preview");
+            if (current_user.empty()) { resp->set_status_code("401"); return; }
 
             // 2. 解析 Hash 参数 (建议封装成 get_query_params 工具函数)
             std::string uri = req->get_request_uri();
@@ -222,7 +291,7 @@ namespace smartnas
 
             // 3. 从数据库获取元数据
             smartnas::core::FileMetadata meta;
-            if (!smartnas::db::DatabaseManager::get_instance().get_user_file_metadata(current_user, hash, meta))
+            if (!smartnas::db::DatabaseManager::get_instance().get_user_file_metadata(current_user, hash, meta) || meta.deleted)
             {
                 resp->set_status_code("404");
                 resp->append_output_body("Error: File not found in database");
@@ -253,69 +322,58 @@ namespace smartnas
             size_t end = total_size == 0 ? 0 : total_size - 1;
             bool client_requested_range = false;
 
-            // 1. 稳健解析 Range 头
+            // Only single byte ranges are supported; ignore multi-range requests.
             protocol::HttpHeaderCursor cursor(req);
             std::string range_val;
-            if (cursor.find("Range", range_val) || cursor.find("range", range_val))
+            if (req->get_method() != std::string("HEAD") &&
+                (cursor.find("Range", range_val) || cursor.find("range", range_val)) &&
+                range_val.rfind("bytes=", 0) == 0 && range_val.find(',') == std::string::npos)
             {
-                if (range_val.find("bytes=") == 0)
+                try
                 {
-                    std::string r = range_val.substr(6);
-                    size_t dash = r.find('-');
-                    if (dash != std::string::npos)
+                    const auto r = range_val.substr(6);
+                    const auto dash = r.find('-');
+                    if (dash == std::string::npos) throw std::invalid_argument("range");
+                    auto number = [](const std::string &v) -> size_t {
+                        if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos)
+                            throw std::invalid_argument("range");
+                        return std::stoull(v);
+                    };
+                    if (dash == 0)
                     {
-                        try
-                        {
-                            std::string s_str = r.substr(0, dash);
-                            std::string e_str = r.substr(dash + 1);
-                            if (!s_str.empty())
-                                start = std::stoull(s_str);
-                            if (!e_str.empty())
-                                end = std::stoull(e_str);
-                            client_requested_range = true;
-                        }
-                        catch (...)
-                        {
-                            client_requested_range = false;
-                        }
+                        const auto suffix = number(r.substr(1));
+                        if (!suffix || !total_size) throw std::invalid_argument("range");
+                        start = suffix >= total_size ? 0 : total_size - suffix;
                     }
+                    else
+                    {
+                        start = number(r.substr(0, dash));
+                        if (dash + 1 < r.size()) end = number(r.substr(dash + 1));
+                    }
+                    if (!total_size || start > end || start >= total_size)
+                        throw std::invalid_argument("range");
+                    end = std::min(end, total_size - 1);
+                    client_requested_range = true;
+                }
+                catch (...)
+                {
+                    resp->set_status_code("416");
+                    resp->add_header_pair("Content-Range", "bytes */" + std::to_string(total_size));
+                    return;
                 }
             }
-
-            // 范围合法性检查
-            if (total_size > 0 && (start > end || start >= total_size))
-            {
-                resp->set_status_code("416");
-                resp->add_header_pair("Content-Range", "bytes */" + std::to_string(total_size));
-                return;
-            }
-            if (total_size > 0 && end >= total_size)
-                end = total_size - 1;
-
-            // 2. 内存安全处理
-            // 只有在浏览器支持断点续传（发了 Range 头）或者文件确实巨大时才截断
-            size_t MAX_CHUNK = 8 * 1024 * 1024; // 建议 8MB，兼顾性能和内存
-            size_t content_length = total_size == 0 ? 0 : end - start + 1;
-
-            // 只有当是分块请求，或者不是下载（比如视频预览）并且确实需要限制的时候，才截断
-            // 注意：对于图片预览或正常下载，不要截断
-            std::string ext = "";
-            size_t dot_pos = meta.filename.rfind('.');
-            if (dot_pos != std::string::npos)
-                ext = meta.filename.substr(dot_pos + 1);
-            for (auto &c : ext)
-                c = tolower(c);
-            bool is_video = (ext == "mp4" || ext == "webm" || ext == "avi");
-
-            if (!is_download && is_video && content_length > MAX_CHUNK)
-            {
-                content_length = MAX_CHUNK;
-                end = start + content_length - 1;
-            }
+            const size_t content_length = total_size == 0 ? 0 : end - start + 1;
+            std::string ext;
+            const auto dot_pos = meta.filename.rfind('.');
+            if (dot_pos != std::string::npos) ext = meta.filename.substr(dot_pos + 1);
+            for (auto &c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            resp->add_header_pair("Cache-Control", "private, no-store");
+            resp->add_header_pair("Referrer-Policy", "no-referrer");
+            resp->add_header_pair("X-Content-Type-Options", "nosniff");
 
             std::shared_ptr<void> mapping;
             const char *mapped_body = nullptr;
-            if (content_length > 0)
+            if (content_length > 0 && req->get_method() != std::string("HEAD"))
             {
                 const long page_size = sysconf(_SC_PAGESIZE);
                 if (page_size <= 0)
@@ -362,6 +420,8 @@ namespace smartnas
                     content_type = "image/png";
                 else if (ext == "mp4")
                     content_type = "video/mp4";
+                else if (ext == "webm")
+                    content_type = "video/webm";
                 else if (ext == "pdf")
                     content_type = "application/pdf";
                 else if (ext == "txt")
@@ -400,7 +460,7 @@ namespace smartnas
 
             // 预览用 inline，下载用 attachment
             std::string disposition = (is_download ? "attachment" : "inline");
-            disposition += "; filename=\"" + encoded_name + "\"";
+            disposition += "; filename=\"" + encoded_name + "\"; filename*=UTF-8''" + encoded_name;
             resp->add_header_pair("Content-Disposition", disposition);
 
             if (req->get_method() == std::string("HEAD"))

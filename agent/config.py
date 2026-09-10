@@ -44,6 +44,11 @@ CACHE_DIR = _path("markdown_cache_dir", "SMARTNAS_CACHE_DIR", "var/cache/markdow
 CACHE_FORMAT_VERSION = 2
 TASK_DB_PATH = _path("task_db_path", "SMARTNAS_TASK_DB", "var/cache/agent_tasks.db")
 SUMMARY_WORKER_COUNT = _value("summary_worker_count", "SMARTNAS_SUMMARY_WORKER_COUNT", 1, int)
+EMBEDDING_THREADS = max(1, _value("embedding_threads", "SMARTNAS_EMBEDDING_THREADS", 2, int))
+EMBEDDING_BATCH_SIZE = max(1, _value("embedding_batch_size", "SMARTNAS_EMBEDDING_BATCH_SIZE", 8, int))
+os.environ.setdefault("OMP_NUM_THREADS", str(EMBEDDING_THREADS))
+os.environ.setdefault("MKL_NUM_THREADS", str(EMBEDDING_THREADS))
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 VECTOR_DIR = _path("vector_dir", "SMARTNAS_VECTOR_DIR", "var/cache/vector")
 EMBEDDING_MODEL_NAME = _value("embedding_model", "SMARTNAS_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")

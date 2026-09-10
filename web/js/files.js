@@ -1,6 +1,41 @@
-        async function fetchFileList() {
+        let fileListSequence = 0;
+        async function showFullSummary(hash) {
+            try {
+                const response = await fetch(`${API_BASE}/api/file-info?${new URLSearchParams({hash})}`, {
+                    headers: {Authorization: `Bearer ${getAuthToken()}`}
+                });
+                if (!response.ok) throw new Error(`请求失败 (${response.status})`);
+                const data = await response.json();
+                const dialog = document.createElement('dialog');
+                dialog.style.cssText = 'max-width:700px;width:90%;max-height:80vh;padding:24px;border-radius:12px;white-space:pre-wrap';
+                const text = document.createElement('div');
+                text.textContent = data.summary || '暂无摘要';
+                const close = document.createElement('button');
+                close.textContent = '关闭';
+                close.onclick = () => dialog.close();
+                dialog.append(text, close);
+                dialog.addEventListener('close', () => dialog.remove());
+                document.body.appendChild(dialog);
+                dialog.showModal();
+            } catch (error) { showToast(error.message, true); }
+        }
+        let fileOffset = 0;
+        let fileTotal = 0;
+        let fileSummaries = 0;
+        let searchTimer;
+        function searchFilesDebounced() {
+            clearTimeout(searchTimer);
+            searchTimer = setTimeout(() => fetchFileList(), 250);
+        }
+        function changeFilePage(delta) {
+            fileOffset = Math.max(0, fileOffset + delta * 100);
+            fetchFileList(true);
+        }
+        async function fetchFileList(keepPage = false) {
             const token = getAuthToken(); // 拿 JWT token
             if (!token) return;
+            if (!keepPage) fileOffset = 0;
+            const sequence = ++fileListSequence;
 
             try {
                 const response = await fetch(listUrl(), {
@@ -11,12 +46,20 @@
                 if (!response.ok) throw new Error("服务器拒绝访问");
 
                 const payload = await response.json();
+                if (sequence !== fileListSequence) return;
+                fileTotal = payload.total || 0;
+                fileSummaries = payload.summaries || 0;
                 window.SmartNASState.files = Array.isArray(payload) ? payload : (payload.files || []);
                 window.SmartNASState.folders = Array.isArray(payload) ? [] : (payload.folders || []);
                 updateStats();
                 renderBreadcrumb();
                 applyFilterAndSort();
+                document.getElementById('file-pagination').innerHTML = `
+                    <button onclick="changeFilePage(-1)" ${fileOffset === 0 ? 'disabled' : ''}>上一页</button>
+                    <span>第 ${Math.floor(fileOffset / 100) + 1} 页 · 共 ${fileTotal} 个文件</span>
+                    <button onclick="changeFilePage(1)" ${fileOffset + 100 >= fileTotal ? 'disabled' : ''}>下一页</button>`;
             } catch (e) {
+                if (sequence !== fileListSequence) return;
                 console.error("获取失败:", e);
                 document.getElementById('file-list').innerHTML = '<div class="p-8 text-center text-red-400">列表加载失败，请检查登录状态</div>';
             }
@@ -33,7 +76,7 @@
                 currentSortDesc = false; // 新字段默认升序
             }
             updateSortIcons();
-            applyFilterAndSort();
+            fetchFileList();
         }
 
         function updateSortIcons() {
@@ -52,43 +95,27 @@
         }
 
         function applyFilterAndSort() {
-            const query = (document.getElementById('searchInput').value || '').toLowerCase().trim();
-
-            let filtered = window.SmartNASState.files.filter(f => {
-                const summary = (f.summary || '').toLowerCase();
-                const tags = Array.isArray(f.tags) ? f.tags.join(' ').toLowerCase() : '';
-                return f.name.toLowerCase().includes(query) || summary.includes(query) || tags.includes(query);
-            });
-
-            filtered.sort((a, b) => {
-                let cmp = 0;
-                if (currentSortField === 'name') {
-                    cmp = a.name.localeCompare(b.name);
-                } else if (currentSortField === 'size') {
-                    cmp = a.rawSize - b.rawSize;
-                } else {
-                    cmp = a.uploadTime - b.uploadTime;
-                }
-                return currentSortDesc ? -cmp : cmp;
-            });
-
-            renderFiles(filtered);
+            renderFiles(window.SmartNASState.files);
         }
 
         function updateStats() {
             const activeTasks = Object.values(summaryTasksByHash).filter(t => ['pending', 'running', 'cancel_requested'].includes(t.status)).length;
-            const summarized = window.SmartNASState.files.filter(f => (f.summary || '').trim()).length;
             const statFiles = document.getElementById('statFiles');
             const statSummaries = document.getElementById('statSummaries');
             const statTasks = document.getElementById('statTasks');
-            if (statFiles) statFiles.innerText = window.SmartNASState.files.length;
-            if (statSummaries) statSummaries.innerText = summarized;
+            if (statFiles) statFiles.innerText = fileTotal;
+            if (statSummaries) statSummaries.innerText = fileSummaries;
             if (statTasks) statTasks.innerText = activeTasks;
         }
 
         function listUrl() {
             const params = new URLSearchParams();
             params.set('dir', window.SmartNASState.currentDirectory);
+            params.set('limit', '100');
+            params.set('offset', String(fileOffset));
+            params.set('sort', currentSortField);
+            params.set('desc', currentSortDesc ? '1' : '0');
+            params.set('q', document.getElementById('searchInput').value.trim());
             if (window.SmartNASState.showingTrash) params.set('deleted', '1');
             return `${API_BASE}/api/list?${params.toString()}`;
         }
@@ -342,6 +369,7 @@
                                 ${getSummaryBadge(file)}
                             </div>
                             <div class="mt-1 text-xs text-gray-500 summary-text">${taskText || (summary ? safeSummary : (canSummarize ? '等待生成摘要' : '暂不参与摘要'))}</div>
+                            ${summary && !window.SmartNASState.showingTrash ? `<button class="text-xs text-blue-600" onclick="showFullSummary('${safeHash}')">完整摘要</button>` : ''}
                             ${tagsHtml ? `<div class="file-tags">${tagsHtml}</div>` : ''}
                         </div>
                     </div>

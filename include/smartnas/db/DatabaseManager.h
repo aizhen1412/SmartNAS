@@ -41,6 +41,9 @@ namespace smartnas
             std::vector<core::FileMetadata> get_user_files(const std::string &username, const std::string &directory = "/", bool include_deleted = false);
             std::vector<core::FileMetadata> get_all_user_files(const std::string &username, bool include_deleted = false);
             std::vector<core::FileMetadata> get_deleted_files(const std::string &username);
+            std::vector<core::FileMetadata> get_file_page(const std::string &owner, const std::string &directory,
+                bool deleted, const std::string &query, const std::string &sort, bool descending,
+                int limit, int offset, long long &total, long long &summaries);
             long long get_user_storage_usage(const std::string &username);
             std::vector<core::FileMetadata> search_files_by_summary(const std::string &owner, const std::string &keyword);
 

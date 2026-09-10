@@ -1,38 +1,56 @@
-        async function openAuthedBlob(path, filenameHint, target = "_blank") {
+        async function toggleBackgroundAI() {
+            try {
+                const headers = {Authorization: `Bearer ${getAuthToken()}`, 'Content-Type': 'application/json'};
+                const current = await fetch(`${AGENT_BASE}/api/agent/background`, {headers});
+                if (!current.ok) throw new Error('无法读取后台状态');
+                const {paused} = await current.json();
+                const response = await fetch(`${AGENT_BASE}/api/agent/background`, {
+                    method: 'POST', headers, body: JSON.stringify({paused: !paused})
+                });
+                if (!response.ok) throw new Error('无法更新后台状态');
+                showToast(paused ? '后台 AI 已恢复' : '后台 AI 将在下一处理阶段暂停，前台问答仍可使用');
+            } catch (error) { showToast(error.message, true); }
+        }
+
+        async function openTransfer(hash, purpose) {
             const token = getAuthToken();
-            if (!token) { showToast("请先登录", true); return; }
-            const response = await fetch(path, {
-                headers: { 'Authorization': `Bearer ${token}` }
-            });
-            if (!response.ok) {
-                throw new Error(`请求失败 (${response.status})`);
+            if (!token) throw new Error("请先登录");
+            // Open synchronously so popup blockers do not discard the preview.
+            const preview = purpose === 'preview' ? window.open('about:blank', '_blank') : null;
+            if (preview) preview.opener = null;
+            try {
+                const params = new URLSearchParams({hash, purpose});
+                const response = await fetch(`${API_BASE}/api/transfer-ticket?${params}`, {
+                    method: 'POST', headers: {Authorization: `Bearer ${token}`}
+                });
+                if (!response.ok) throw new Error(`请求失败 (${response.status})`);
+                const {ticket} = await response.json();
+                const path = purpose === 'download' ? '/download' : '/api/preview';
+                const url = `${API_BASE}${path}?${new URLSearchParams({hash, ticket})}`;
+                if (preview) preview.location.replace(url);
+                else {
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.rel = 'noreferrer noopener';
+                    if (purpose === 'preview') link.target = '_blank';
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                }
+            } catch (error) {
+                if (preview) preview.close();
+                throw error;
             }
-            const blob = await response.blob();
-            const objectUrl = URL.createObjectURL(blob);
-            const win = window.open(objectUrl, target);
-            if (!win) {
-                const link = document.createElement('a');
-                link.href = objectUrl;
-                link.download = filenameHint || 'download';
-                link.click();
-            }
-            setTimeout(() => URL.revokeObjectURL(objectUrl), 60 * 1000);
         }
 
         async function downloadByHash(hash) {
-            try {
-                await openAuthedBlob(`${API_BASE}/download?hash=${encodeURIComponent(hash)}`, 'download', "_blank");
-            } catch (error) {
-                showToast(`下载失败：${error.message}`, true);
-            }
+            try { await openTransfer(hash, 'download'); }
+            catch (error) { showToast(`下载失败：${error.message}`, true); }
         }
 
         async function previewByHash(hash) {
-            try {
-                await openAuthedBlob(`${API_BASE}/api/preview?hash=${encodeURIComponent(hash)}`, 'preview', "_blank");
-            } catch (error) {
-                showToast(`预览失败：${error.message}`, true);
-            }
+            try { await openTransfer(hash, 'preview'); }
+            catch (error) { showToast(`预览失败：${error.message}`, true); }
         }
 
         async function startSummarizeByHash(hash, options = {}) {
@@ -180,7 +198,7 @@
                 }
             }));
 
-            if (shouldRefresh) fetchFileList();
+            if (shouldRefresh) fetchFileList(true);
             updateStats();
             applyFilterAndSort();
         }

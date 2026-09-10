@@ -11,6 +11,8 @@ SmartNAS 是一个面向个人 NAS / 家庭服务器的智能网盘实验项目�
 - 用户注册、登录和 JWT 鉴权。
 - 文件上传、下载、预览。
 - 大文件分片上传、断点续传和 SHA-256 合并校验。
+- Worker 增量哈希、分片失败重试、取消上传及速度显示。
+- 浏览器直连下载/Range 预览，使用单文件短期凭证。
 - 文件列表、目录浏览、文件夹创建。
 - 文件重命名、移动。
 - 回收站：删除、恢复、彻底删除。
@@ -18,12 +20,12 @@ SmartNAS 是一个面向个人 NAS / 家庭服务器的智能网盘实验项目�
 - 文件统计信息。
 - 文件名、摘要、AI 标签的简单搜索和分类。
 - SQLite 元数据存储，文件本体按内容 hash 存放在 `var/data`。
+- 服务端文件分页、排序和搜索，完整摘要按需读取。
 - 单页 Web UI，入口由核心服务直接提供。
 
 ### Agent / AI 能力
 
 完整配置、接口、缓存与后台任务说明见 [Agent 功能说明](docs/agent-service.md)。
-代码边界与目录职责见 [整体架构说明](docs/architecture.md)。
 整体架构、目录约定和逐文件职责见 [整体架构说明](docs/architecture.md)。
 
 - 使用 MarkItDown 将文件转换为 Markdown。
@@ -47,7 +49,7 @@ SmartNAS 是一个面向个人 NAS / 家庭服务器的智能网盘实验项目�
 - 用户级持久化 FAISS 索引，并在查询时同步删除和重命名状态。
 - 摘要任务持久化、按用户隔离，并支持去重、取消和重试。
 - 用户操作和完整 Agent 结果写入轮转 JSONL 审计日志。
-- Agent 流式聊天，可停止生成，并通过 function calling 搜索文件。
+- Agent 统一检索问答，SSE 在来源核查完成后返回答案。
 - 通过 DeepSeek API 生成聊天、摘要和问答内容。
 
 ## 目录结构
@@ -78,6 +80,27 @@ SmartNAS/
 ```
 
 ## 运行环境
+
+### 个人 NAS 的传输与资源控制
+
+- 上传默认 8 MiB 分片、4 并发；前端单文件上传，哈希在 Worker 中增量计算，不将整个大文件读入页面内存。瞬时网络错误和 429/5xx 最多尝试三次，认证/参数错误不重试。取消保留已传分片，重选同一文件恢复；取消客户端请求不保证终止已开始的服务端合并。
+- 分片先写临时文件再重命名。合并校验通过后 `fsync`、原子发布，元数据写入成功才清理分片并报告成功。同内容提交和永久删除共享进程内锁。仍采用顺序合并，没有宣称消除额外磁盘读写；仅支持一个 Core 进程管理同一数据目录。
+- Core 重启后需重新初始化上传，可复用已有分片。文件系统与 SQLite 不是跨系统事务：中断可能留下已发布但尚未入库的文件或临时文件，重传可修复；这不等于已有自动孤儿文件回收或断电零丢失保证。
+- 下载/预览先用登录 JWT 申请 `/api/transfer-ticket?hash=...&purpose=download|preview`，再由浏览器直接请求文件。凭证有效 15 分钟，绑定用户、文件和用途，不可用于其他 API；每次读取仍检查文件权限。已开始的下载不会因到期自动中断；到期后新建 Range 请求需要重新打开预览。部署反向代理时避免记录含 `ticket` 的完整 URL，并使用 HTTPS。
+- `/api/list` 默认每页 100，最多 200；支持 `limit`、`offset`、`sort=name|size|time`、`desc=0|1`、`q`、`dir`、`deleted=1`。返回筛选总数、当前页已摘要数及最多 180 字摘要预览；完整摘要走 `/api/file-info?hash=...`。`/api/v1/files/all` 仍用于 Agent 全量元数据同步。子目录列表暂未分页，深分页采用 OFFSET。
+- `embedding_threads=2`、`embedding_batch_size=8` 控制本地模型 CPU 线程和批大小；后台并发沿用 `summary_worker_count`，个人 NAS 建议保持 1。侧栏可暂停/恢复当前用户后台 AI，在处理阶段或 embedding 批次边界生效，不抢占已经执行的转换、远程模型调用或磁盘操作；暂停状态重启后清空，前台问答不暂停。这不是严格的带宽/内存配额。
+
+### 回归与本机基准
+
+```bash
+cmake --build build -j 2
+PYTHONDONTWRITEBYTECODE=1 python3 tests/test_core_api.py build/bin/SmartNAS
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_agent*.py'
+node tests/test_web_transfer.cjs
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/benchmark_core.py --size-mib 32 --files 10000 --concurrency 4
+```
+
+Core 回归和基准启动隔离服务，数据库、合成文件都在临时目录，结束后关闭服务并清理，不访问现有 NAS 数据。基准报告上传速度、合并耗时、带完整性校验的下载速度、目录 P95、响应大小和采样 Core RSS。它测的是本机回环与热缓存，不是局域网带宽、真实机械盘持续吞吐或浏览器峰值内存；真实 NAS 仍需在目标硬件上分开测冷/热缓存、不同分片/并发、AI 开启/暂停。脚本客户端将测试文件保存在内存，默认 32 MiB，不适合直接作为超大文件压测器。
 
 ### C++ 核心服务
 

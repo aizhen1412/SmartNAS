@@ -95,6 +95,7 @@ namespace smartnas
                 return;
             }
             auto &db = db::DatabaseManager::get_instance();
+            std::lock_guard<std::mutex> content_lock(core::FileManager::content_mutex(hash));
             if (db.delete_file_metadata(hash, username))
             {
                 if (db.count_file_references(hash) == 0)

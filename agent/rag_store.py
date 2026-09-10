@@ -18,6 +18,8 @@ from .config import (
     VECTOR_DIR,
 )
 from .core_client import fetch_all_user_files, get_user_identity
+from .config import EMBEDDING_THREADS, EMBEDDING_BATCH_SIZE
+from .resource_control import wait_background
 
 try:
     import numpy as np
@@ -66,6 +68,10 @@ def get_embedding_model():
     if SentenceTransformer is None:
         raise HTTPException(status_code=503, detail=f"sentence-transformers 加载失败: {SENTENCE_TRANSFORMERS_IMPORT_ERROR}")
 
+    import torch
+    torch.set_num_threads(EMBEDDING_THREADS)
+    if faiss is not None:
+        faiss.omp_set_num_threads(EMBEDDING_THREADS)
     embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
     return embedding_model
 
@@ -76,15 +82,18 @@ def encode_texts(texts: List[str]):
     if not texts:
         return np.zeros((0, 0), dtype="float32")
 
-    model = get_embedding_model()
-    with embedding_generation_lock:
-        vectors = model.encode(
-            texts,
-            batch_size=16,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
-    return np.asarray(vectors, dtype="float32")
+    batches = []
+    for offset in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+        wait_background()
+        with embedding_generation_lock:
+            model = get_embedding_model()
+            batches.append(model.encode(
+                texts[offset:offset + EMBEDDING_BATCH_SIZE],
+                batch_size=EMBEDDING_BATCH_SIZE,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            ))
+    return np.concatenate(batches).astype("float32", copy=False)
 
 
 def split_text(value: str, max_chars: int) -> List[str]:
