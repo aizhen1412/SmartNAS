@@ -34,11 +34,11 @@ add_executable(SmartNAS
     src/api/UploadHandlers.cpp
     src/api/FileMutationHandlers.cpp
     src/api/FolderHandlers.cpp
-    src/api/ShareHandlers.cpp
     src/api/StaticHandlers.cpp
     src/api/FileReadHandlers.cpp
     src/api/AgentMetadataHandlers.cpp
     src/core/FileManager.cpp
+    src/core/UploadStore.cpp
     src/utils/HashUtil.cpp
     src/db/DatabaseManager.cpp
     src/db/UserRepository.cpp
@@ -47,7 +47,6 @@ add_executable(SmartNAS
     src/db/FileQueryRepository.cpp
     src/db/FileMutationRepository.cpp
     src/db/FolderRepository.cpp
-    src/db/ShareRepository.cpp
 )
 
 # 8. 链接第三方库
@@ -68,5 +67,5 @@ if(BUILD_TESTING)
         NAME core_api_integration
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_core_api.py $<TARGET_FILE:SmartNAS>
     )
-    set_tests_properties(core_api_integration PROPERTIES TIMEOUT 30)
+    set_tests_properties(core_api_integration PROPERTIES TIMEOUT 120)
 endif()

@@ -15,32 +15,22 @@
         async function openTransfer(hash, purpose) {
             const token = getAuthToken();
             if (!token) throw new Error("请先登录");
-            // Open synchronously so popup blockers do not discard the preview.
-            const preview = purpose === 'preview' ? window.open('about:blank', '_blank') : null;
-            if (preview) preview.opener = null;
-            try {
-                const params = new URLSearchParams({hash, purpose});
-                const response = await fetch(`${API_BASE}/api/transfer-ticket?${params}`, {
-                    method: 'POST', headers: {Authorization: `Bearer ${token}`}
-                });
-                if (!response.ok) throw new Error(`请求失败 (${response.status})`);
-                const {ticket} = await response.json();
-                const path = purpose === 'download' ? '/download' : '/api/preview';
-                const url = `${API_BASE}${path}?${new URLSearchParams({hash, ticket})}`;
-                if (preview) preview.location.replace(url);
-                else {
-                    const link = document.createElement('a');
-                    link.href = url;
-                    link.rel = 'noreferrer noopener';
-                    if (purpose === 'preview') link.target = '_blank';
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                }
-            } catch (error) {
-                if (preview) preview.close();
-                throw error;
+            if (purpose === 'preview') {
+                window.open(`/assets/preview.html?${new URLSearchParams({hash})}`, '_blank', 'noopener,noreferrer');
+                return;
             }
+            const params = new URLSearchParams({hash, purpose: 'download'});
+            const response = await fetch(`${API_BASE}/api/transfer-ticket?${params}`, {
+                method: 'POST', headers: {Authorization: `Bearer ${token}`}
+            });
+            if (!response.ok) throw new Error(`请求失败 (${response.status})`);
+            const {ticket} = await response.json();
+            const link = document.createElement('a');
+            link.href = `${API_BASE}/download?${new URLSearchParams({hash, ticket})}`;
+            link.rel = 'noreferrer noopener';
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
         }
 
         async function downloadByHash(hash) {
@@ -187,9 +177,10 @@
                     const data = await response.json();
                     if (response.ok) {
                         summaryTasksByHash[data.hash] = data;
-                        if (['success', 'failed', 'cancelled'].includes(data.status)) {
+                        if (['success', 'partial_success', 'failed', 'cancelled'].includes(data.status)) {
                             shouldRefresh = true;
                             if (data.status === 'success') showToast("摘要和标签已生成");
+                            if (data.status === 'partial_success') showToast(`部分完成：${data.message}，可重试未完成阶段`, true);
                             if (data.status === 'failed') showToast(`摘要和标签失败: ${data.message}`, true);
                         }
                     }
@@ -291,7 +282,7 @@
                 method: 'POST',
                 headers: { 'Authorization': `Bearer ${token}` }
             });
-            showToast(res.ok ? "已恢复" : "恢复失败", !res.ok);
+            showToast(res.ok ? "已恢复" : res.status === 409 ? "相同内容文件已存在，无法重复恢复" : "恢复失败", !res.ok);
             if (res.ok) {
                 startSummarizeByHash(hash, { force: true, silent: true });
             }
@@ -468,26 +459,6 @@
             }
         }
 
-        async function shareByHash(hash) {
-            const token = getAuthToken();
-            if (!token) return;
-            const res = await fetch(`${API_BASE}/api/share/create?hash=${encodeURIComponent(hash)}&hours=24`, {
-                method: 'POST',
-                headers: { 'Authorization': `Bearer ${token}` }
-            });
-            const data = await res.json();
-            if (!res.ok) {
-                showToast("分享失败", true);
-                return;
-            }
-            const url = `${window.location.origin}${data.url}`;
-            try {
-                await navigator.clipboard.writeText(url);
-                showToast("分享链接已复制，有效期 24 小时");
-            } catch {
-                showToast(url);
-            }
-        }
 
         async function createFolder() {
             const token = getAuthToken();

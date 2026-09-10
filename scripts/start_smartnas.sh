@@ -30,27 +30,34 @@ fi
 
 cmake --build "$ROOT_DIR/build"
 
+SERVICE_PIDS=()
+cleanup() {
+    trap '' INT TERM
+    if ((${#SERVICE_PIDS[@]})); then
+        kill "${SERVICE_PIDS[@]}" 2>/dev/null || true
+        wait "${SERVICE_PIDS[@]}" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 "$ROOT_DIR/build/bin/SmartNAS" "$SMARTNAS_CONFIG" &
 CORE_PID=$!
+SERVICE_PIDS+=("$CORE_PID")
 
-python3 "$ROOT_DIR/scripts/agent_service.py" &
+env -u SMARTNAS_OWNER_PASSWORD python3 "$ROOT_DIR/scripts/agent_service.py" &
 AGENT_PID=$!
-
-cleanup() {
-    kill "$CORE_PID" "$AGENT_PID" 2>/dev/null || true
-}
-trap cleanup EXIT INT TERM
+SERVICE_PIDS+=("$AGENT_PID")
 
 sleep 1
 if ! kill -0 "$CORE_PID" 2>/dev/null; then
     echo "SmartNAS Core failed to start."
-    kill "$AGENT_PID" 2>/dev/null || true
     exit 1
 fi
 
 if ! kill -0 "$AGENT_PID" 2>/dev/null; then
     echo "SmartNAS Agent failed to start."
-    kill "$CORE_PID" 2>/dev/null || true
     exit 1
 fi
 
@@ -66,4 +73,10 @@ else
 fi
 echo "Press Ctrl+C to stop both services."
 
-wait
+# A successful child exit is also unexpected while serving. EXIT cleans up
+# and reaps the remaining child, including its graceful shutdown work.
+SERVICE_STATUS=0
+wait -n "$CORE_PID" "$AGENT_PID" || SERVICE_STATUS=$?
+echo "SmartNAS service exited unexpectedly (status $SERVICE_STATUS); stopping both services." >&2
+if ((SERVICE_STATUS == 0)); then SERVICE_STATUS=1; fi
+exit "$SERVICE_STATUS"

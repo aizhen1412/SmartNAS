@@ -8,6 +8,7 @@
   "data_dir": "var/data",
   "web_dir": "web",
   "jwt_secret": "",
+  "owner": "",
 
   "upload_chunk_size": 8388608,
   "upload_concurrency": 4,

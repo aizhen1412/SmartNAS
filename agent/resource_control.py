@@ -4,6 +4,30 @@ import threading
 _condition = threading.Condition()
 _paused = set()
 _context = threading.local()
+_stopping = False
+
+
+class BackgroundCancelled(Exception):
+    pass
+
+
+def reset_background_shutdown():
+    global _stopping
+    with _condition:
+        _stopping = False
+        _paused.clear()
+
+
+def request_background_shutdown():
+    global _stopping
+    with _condition:
+        _stopping = True
+        _condition.notify_all()
+
+
+def background_stopping():
+    with _condition:
+        return _stopping
 
 
 def set_background_owner(owner=None, cancel=None):
@@ -30,7 +54,9 @@ def wait_background():
     owner = getattr(_context, "owner", None)
     cancel = getattr(_context, "cancel", None)
     with _condition:
-        while owner in _paused:
-            if cancel and cancel.is_set():
+        while owner is not None:
+            if _stopping or (cancel and cancel.is_set()):
+                raise BackgroundCancelled("后台任务已取消或服务正在关闭")
+            if owner not in _paused:
                 return
             _condition.wait(.25)

@@ -7,6 +7,8 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <iostream>
+#include <algorithm>
 
 namespace
 {
@@ -93,7 +95,47 @@ namespace smartnas
     namespace db
     {
 
-        bool DatabaseManager::register_user(const std::string &username, const std::string &password)
+        bool DatabaseManager::configure_single_owner(const std::string &configured_owner, const std::string &initial_password)
+        {
+            // Startup only. Never remove or merge legacy accounts and their files.
+            sqlite3_stmt *stmt = nullptr;
+            if (sqlite3_prepare_v2(db_, "SELECT username FROM users ORDER BY id", -1, &stmt, nullptr) != SQLITE_OK)
+                return false;
+            std::vector<std::string> users;
+            int status;
+            while ((status = sqlite3_step(stmt)) == SQLITE_ROW)
+                users.emplace_back(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)));
+            sqlite3_finalize(stmt);
+            if (status != SQLITE_DONE) return false;
+            if (users.empty())
+            {
+                const auto name = configured_owner.empty() ? std::string("owner") : configured_owner;
+                if (initial_password.size() < 12 || !create_owner(name, initial_password))
+                {
+                    std::cerr << "[Owner] 首次启动请在 NAS 本机设置 SMARTNAS_OWNER_PASSWORD（至少 12 字节）。" << std::endl;
+                    return false;
+                }
+                owner_ = name;
+            }
+            else
+            {
+                if (configured_owner.empty() && users.size() != 1)
+                {
+                    std::cerr << "[Owner] 检测到多个旧账号，请用 SMARTNAS_OWNER 指定唯一使用者；原资料不会删除。" << std::endl;
+                    return false;
+                }
+                const auto selected = configured_owner.empty() ? users.front() : configured_owner;
+                if (std::find(users.begin(), users.end(), selected) == users.end())
+                {
+                    std::cerr << "[Owner] 指定账号不在现有数据库中，拒绝自动创建或迁移。" << std::endl;
+                    return false;
+                }
+                owner_ = selected;
+            }
+            return true;
+        }
+
+        bool DatabaseManager::create_owner(const std::string &username, const std::string &password)
         {
             std::lock_guard<std::mutex> lock(mtx_);
             std::string hash = pbkdf2_hash(password);
@@ -119,6 +161,7 @@ namespace smartnas
 
         bool DatabaseManager::authenticate_user(const std::string &username, const std::string &password)
         {
+            if (!is_owner(username)) return false;
             std::lock_guard<std::mutex> lock(mtx_);
             std::string sql = "SELECT password_hash FROM users WHERE username=?;";
             sqlite3_stmt *stmt;

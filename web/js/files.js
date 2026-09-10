@@ -138,7 +138,7 @@
             const crumbs = [`<button onclick="openDirectory('/')" class="hover:text-blue-600 font-semibold">根目录</button>`];
             parts.forEach(part => {
                 path += '/' + part;
-                crumbs.push(`<button onclick="openDirectory('${escapeHtml(path)}')" class="hover:text-blue-600">${escapeHtml(part)}</button>`);
+                crumbs.push(`<button data-directory="${escapeHtml(path)}" class="hover:text-blue-600">${escapeHtml(part)}</button>`);
             });
             el.innerHTML = crumbs.join('<span class="mx-2 text-gray-300">/</span>');
         }
@@ -240,6 +240,9 @@
             if (task && ['pending', 'running', 'cancel_requested'].includes(task.status)) {
                 return '<span class="summary-pill summary-running"><i class="fas fa-spinner fa-spin"></i>摘要中</span>';
             }
+            if (task && task.status === 'partial_success') {
+                return '<span class="summary-pill summary-failed">部分完成，可重试</span>';
+            }
             if (task && task.status === 'failed') {
                 return '<span class="summary-pill summary-failed"><i class="fas fa-circle-exclamation"></i>失败</span>';
             }
@@ -263,7 +266,7 @@
             let taskAction = '';
             if (task && ['pending', 'running', 'cancel_requested'].includes(task.status)) {
                 taskAction = `<button onclick="cancelSummaryTask('${task.id}'); closeActionMenu();"><i class="fas fa-stop"></i>取消任务</button>`;
-            } else if (task && ['failed', 'cancelled'].includes(task.status)) {
+            } else if (task && ['failed', 'cancelled', 'partial_success'].includes(task.status)) {
                 taskAction = `<button onclick="retrySummaryTask('${task.id}'); closeActionMenu();"><i class="fas fa-rotate-right"></i>重试任务</button>`;
             }
 
@@ -276,9 +279,8 @@
                 menu.innerHTML = `
                     ${taskAction}
                     <button onclick="askFileByHash('${hash}'); closeActionMenu();" style="${disabledClass}"><i class="fas fa-circle-question"></i>问这个文件</button>
-                    <button onclick="renameByHash('${hash}', '${encodeURIComponent(name)}'); closeActionMenu();"><i class="fas fa-pen"></i>重命名</button>
+                    <button data-rename-hash="${escapeHtml(hash)}" data-name="${escapeHtml(name)}"><i class="fas fa-pen"></i>重命名</button>
                     <button onclick="moveByHash('${hash}'); closeActionMenu();"><i class="fas fa-folder-tree"></i>移动</button>
-                    <button onclick="shareByHash('${hash}'); closeActionMenu();"><i class="fas fa-link"></i>分享</button>
                     <button class="danger" onclick="confirmDelete('${hash}'); closeActionMenu();"><i class="fas fa-trash"></i>移入回收站</button>
                 `;
             }
@@ -308,6 +310,12 @@
         }
 
         document.addEventListener('click', closeActionMenu);
+        document.addEventListener('click', event => {
+            const button = event.target.closest('[data-directory], [data-rename-hash]');
+            if (!button) return;
+            if (button.dataset.directory !== undefined) openDirectory(button.dataset.directory);
+            else { renameByHash(button.dataset.renameHash, encodeURIComponent(button.dataset.name)); closeActionMenu(); }
+        });
         window.addEventListener('resize', closeActionMenu);
 
         function renderFiles(files) {
@@ -328,7 +336,7 @@
                         <div class="w-9 h-9 rounded-lg bg-amber-100 flex items-center justify-center flex-shrink-0">
                             <i class="fas fa-folder text-amber-500 text-lg"></i>
                         </div>
-                        <button onclick="openDirectory('${safePath}')" class="text-sm font-semibold text-gray-800 truncate hover:text-blue-600 text-left">${safeName}</button>
+                        <button data-directory="${safePath}" class="text-sm font-semibold text-gray-800 truncate hover:text-blue-600 text-left">${safeName}</button>
                     </div>
                     <div class="md:col-span-2 text-sm text-gray-400">文件夹</div>
                     <div class="md:col-span-2"></div>

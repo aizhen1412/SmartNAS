@@ -2,6 +2,9 @@ import hashlib
 import json
 import os
 import shutil
+from contextlib import contextmanager
+from collections import OrderedDict
+from . import vector_repository
 import threading
 import time
 from pathlib import Path
@@ -48,7 +51,10 @@ else:
 
 embedding_model = None
 embedding_generation_lock = threading.Lock()
-vector_store_lock = threading.Lock()
+vector_store_lock = threading.RLock()
+_snapshot_lock = threading.Lock()
+_snapshots = OrderedDict()
+_batch = threading.local()
 vector_reconcile_cache: Dict[str, Dict[str, Any]] = {}
 vector_reconcile_cache_lock = threading.Lock()
 VECTOR_RECONCILE_TTL_SECONDS = 30
@@ -164,57 +170,47 @@ def vector_manifest_path(token: str) -> Path:
 
 
 def load_index_manifest(token: str) -> Dict[str, Any]:
-    path = vector_manifest_path(token)
-    if not path.exists():
-        return {"version": 1, "embedding_model": EMBEDDING_MODEL_NAME, "files": {}}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"version": 1, "embedding_model": EMBEDDING_MODEL_NAME, "files": {}}
-    if not isinstance(payload, dict):
-        return {"version": 1, "embedding_model": EMBEDDING_MODEL_NAME, "files": {}}
-    files = payload.get("files")
-    if not isinstance(files, dict):
-        payload["files"] = {}
-    payload.setdefault("version", 1)
-    payload.setdefault("embedding_model", EMBEDDING_MODEL_NAME)
-    return payload
+    revision, _, files = vector_repository.snapshot(vector_namespace_dir(token), include_chunks=False)
+    return {"version": 3, "revision": revision, "embedding_model": EMBEDDING_MODEL_NAME,
+            "files": files, "updated_at": max((f.get("updated_at", 0) for f in files.values()), default=0)}
 
 
 def save_index_manifest(token: str, manifest: Dict[str, Any]) -> None:
-    path = vector_manifest_path(token)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    manifest = {
-        **manifest,
-        "version": 1,
-        "embedding_model": EMBEDDING_MODEL_NAME,
-        "updated_at": int(time.time()),
-        "files": manifest.get("files", {}),
-    }
-    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    vector_repository.replace_statuses(vector_namespace_dir(token), manifest.get("files", {}))
 
 
-def mark_file_index_status(
-    token: str,
-    file_hash: str,
-    filename: str,
-    status: str,
-    *,
-    chunk_count: int = 0,
-    error: Optional[str] = None,
-) -> None:
-    manifest = load_index_manifest(token)
-    files = manifest.setdefault("files", {})
-    files[file_hash] = {
-        "hash": file_hash,
-        "filename": filename,
-        "status": status,
-        "chunk_count": chunk_count,
-        "embedding_model": EMBEDDING_MODEL_NAME,
-        "updated_at": int(time.time()),
-        "error": error,
-    }
-    save_index_manifest(token, manifest)
+def mark_file_index_status(token, file_hash, filename, status, *, chunk_count=0, error=None):
+    item = {"hash": file_hash, "filename": filename, "status": status,
+            "chunk_count": chunk_count, "embedding_model": EMBEDDING_MODEL_NAME,
+            "updated_at": int(time.time()), "error": error}
+    vector_repository.update_status(vector_namespace_dir(token), file_hash, item)
+
+
+@contextmanager
+def vector_batch(token, batch_size=8):
+    """Bounded incremental transactions; completed files remain durable on cancellation."""
+    previous = getattr(_batch, "pending", None)
+    pending = []
+    root = vector_namespace_dir(token)
+    _batch.pending = (root, pending, batch_size)
+    try:
+        yield
+    finally:
+        _batch.pending = previous
+        if pending:
+            vector_repository.replace_files(root, pending)
+
+
+def _commit_file(token, file_hash, chunks, status):
+    root = vector_namespace_dir(token)
+    batch = getattr(_batch, "pending", None)
+    if batch and batch[0] == root:
+        batch[1].append((file_hash, chunks, status))
+        if len(batch[1]) >= batch[2]:
+            vector_repository.replace_files(root, batch[1])
+            batch[1].clear()
+    else:
+        vector_repository.replace_files(root, [(file_hash, chunks, status)])
 
 
 def index_status(token: str) -> Dict[str, Any]:
@@ -233,37 +229,34 @@ def index_status(token: str) -> Dict[str, Any]:
     }
 
 
-def load_vector_chunks(token: str) -> List[Dict[str, Any]]:
-    path = vector_chunks_path(token)
-    if not path.exists():
-        return []
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(payload, dict):
-        return payload.get("chunks", [])
-    return payload if isinstance(payload, list) else []
+def load_vector_chunks(token: str, file_hash=None) -> List[Dict[str, Any]]:
+    return vector_repository.snapshot(vector_namespace_dir(token), file_hash)[1]
 
 
 def save_vector_chunks(token: str, chunks: List[Dict[str, Any]]) -> None:
-    chunks = [chunk for chunk in chunks if chunk.get("embedding") and chunk.get("text")]
-    path = vector_chunks_path(token)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "version": 2,
-        "embedding_model": EMBEDDING_MODEL_NAME,
-        "updated_at": int(time.time()),
-        "chunks": chunks,
-    }
-    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    index_path = vector_index_path(token)
-    if faiss is not None and chunks:
-        embeddings = np.asarray([chunk["embedding"] for chunk in chunks], dtype="float32")
-        index = faiss.IndexFlatIP(embeddings.shape[1])
-        index.add(embeddings)
-        temp_path = index_path.with_suffix(".tmp")
-        faiss.write_index(index, str(temp_path))
-        os.replace(temp_path, index_path)
-    elif index_path.exists():
-        index_path.unlink()
+    vector_repository.replace_all(vector_namespace_dir(token), chunks)
+
+
+def _search_snapshot(token):
+    root = vector_namespace_dir(token)
+    with _snapshot_lock:
+        revision = vector_repository.revision(root)
+        cached = _snapshots.get(str(root))
+        if cached and cached[0] == revision:
+            _snapshots.move_to_end(str(root))
+            return cached
+        revision, chunks, _ = vector_repository.snapshot(root)
+        chunks = [c for c in chunks if c.get("embedding") and c.get("text")]
+        embeddings = np.asarray([c["embedding"] for c in chunks], dtype="float32")
+        index = None
+        if faiss is not None and chunks:
+            index = faiss.IndexFlatIP(embeddings.shape[1])
+            index.add(embeddings)
+        cached = (revision, chunks, embeddings, index)
+        _snapshots[str(root)] = cached
+        while len(_snapshots) > 4:
+            _snapshots.popitem(last=False)
+        return cached
 
 
 def rag_has_file_index(token: str, file_hash: str) -> bool:
@@ -279,34 +272,13 @@ def reconcile_vector_store(token: str) -> Dict[str, int]:
         if cached and now - cached.get("checked_at", 0) < VECTOR_RECONCILE_TTL_SECONDS:
             return cached["result"]
 
+    root = vector_namespace_dir(token)
+    revision = vector_repository.revision(root)
     files = fetch_all_user_files(token)
     active = {item.get("hash"): item.get("name", "") for item in files if item.get("hash")}
-    with vector_store_lock:
-        chunks = load_vector_chunks(token)
-        kept = []
-        removed = 0
-        renamed = 0
-        for chunk in chunks:
-            file_hash = chunk.get("hash")
-            if file_hash not in active:
-                removed += 1
-                continue
-            filename = active[file_hash]
-            if filename and chunk.get("filename") != filename:
-                chunk["filename"] = filename
-                renamed += 1
-            kept.append(chunk)
-        if removed or renamed:
-            save_vector_chunks(token, kept)
-            manifest = load_index_manifest(token)
-            files_manifest = manifest.setdefault("files", {})
-            for file_hash in list(files_manifest):
-                if file_hash not in active:
-                    files_manifest.pop(file_hash, None)
-                elif active[file_hash]:
-                    files_manifest[file_hash]["filename"] = active[file_hash]
-            save_index_manifest(token, manifest)
-    result = {"active_files": len(active), "removed_chunks": removed, "renamed_chunks": renamed}
+    result = vector_repository.reconcile(root, revision, active)
+    if result is None:
+        return {"active_files": len(active), "removed_chunks": 0, "renamed_chunks": 0}
     with vector_reconcile_cache_lock:
         vector_reconcile_cache[owner] = {"checked_at": now, "result": result}
     if audit_callback:
@@ -337,11 +309,10 @@ def index_markdown_for_rag(file_hash: str, filename: str, markdown_text: str, to
             }
         )
 
-    with vector_store_lock:
-        existing = [chunk for chunk in load_vector_chunks(token) if chunk.get("hash") != file_hash]
-        existing.extend(new_chunks)
-        save_vector_chunks(token, existing)
-        mark_file_index_status(token, file_hash, filename, "indexed", chunk_count=len(new_chunks))
+    _commit_file(token, file_hash, new_chunks, {
+        "hash": file_hash, "filename": filename, "status": "indexed",
+        "chunk_count": len(new_chunks), "embedding_model": EMBEDDING_MODEL_NAME,
+        "updated_at": now, "error": None})
     return len(new_chunks)
 
 
@@ -356,9 +327,7 @@ def search_rag_chunks(
         return {"available": True, "results": [], "reason": "empty query"}
 
     reconcile_vector_store(token)
-    with vector_store_lock:
-        chunks = load_vector_chunks(token)
-    chunks = [chunk for chunk in chunks if chunk.get("embedding") and chunk.get("text")]
+    revision, chunks, snapshot_embeddings, snapshot_index = _search_snapshot(token)
     if file_hash:
         chunks = [chunk for chunk in chunks if chunk.get("hash") == file_hash]
     if directory:
@@ -376,23 +345,15 @@ def search_rag_chunks(
     if query_vector.shape[0] == 0:
         return {"available": True, "results": [], "reason": "empty query vector"}
 
-    embeddings = np.asarray([chunk["embedding"] for chunk in chunks], dtype="float32")
+    embeddings = (np.asarray([chunk["embedding"] for chunk in chunks], dtype="float32")
+                  if file_hash or directory else snapshot_embeddings)
     if embeddings.ndim != 2 or embeddings.shape[0] == 0:
         return {"available": True, "results": [], "reason": "empty embeddings"}
-
+    if embeddings.shape[1] != query_vector.shape[1]:
+        return {"available": False, "results": [], "reason": "embedding model changed; rebuild index"}
     limit = max(1, min(top_k, len(chunks)))
-    persisted_index = vector_index_path(token)
-    if faiss is not None and not file_hash and not directory and persisted_index.exists():
-        index = faiss.read_index(str(persisted_index))
-        if index.ntotal != len(chunks):
-            index = faiss.IndexFlatIP(embeddings.shape[1])
-            index.add(embeddings)
-        scores, ids = index.search(query_vector, limit)
-        pairs = zip(ids[0].tolist(), scores[0].tolist())
-    elif faiss is not None:
-        index = faiss.IndexFlatIP(embeddings.shape[1])
-        index.add(embeddings)
-        scores, ids = index.search(query_vector, limit)
+    if snapshot_index is not None and not file_hash and not directory:
+        scores, ids = snapshot_index.search(query_vector, limit)
         pairs = zip(ids[0].tolist(), scores[0].tolist())
     else:
         scores = embeddings @ query_vector[0]
@@ -428,7 +389,9 @@ def health_status() -> Dict[str, Any]:
         "faiss_available": faiss is not None,
         "faiss_error": str(FAISS_IMPORT_ERROR) if FAISS_IMPORT_ERROR else None,
         "vector_dir": str(VECTOR_DIR),
-        "persistent_faiss": faiss is not None,
+        "persistent_faiss": False,
+        "vector_storage": "sqlite-transactional",
+        "faiss_snapshot": faiss is not None,
         "chunk_chars": RAG_CHUNK_CHARS,
         "chunk_overlap": RAG_CHUNK_OVERLAP,
         "top_k": RAG_TOP_K,

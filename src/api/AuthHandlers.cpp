@@ -72,53 +72,6 @@ namespace smartnas
     {
         using namespace detail;
 
-        void Router::handle_register(WFHttpTask *task)
-        {
-            auto *req = task->get_req();
-            auto *resp = task->get_resp();
-
-            std::string user = "";
-            std::string pwd = "";
-
-            // --- 【直接利用扫描逻辑获取数据】 ---
-            protocol::HttpHeaderCursor cursor(req);
-            std::string h_name, h_value;
-            while (cursor.next(h_name, h_value))
-            {
-                // 我们在扫描过程中，顺便把 User 和 Password 存下来
-                // 使用 if 判断不区分大小写
-                if (h_name == "User" || h_name == "user")
-                {
-                    user = h_value;
-                }
-                else if (h_name == "Password" || h_name == "password")
-                {
-                    pwd = h_value;
-                }
-            }
-            fill_credentials_from_body(req, user, pwd);
-
-            std::cout << "[Register Attempt] User: " << user << std::endl;
-
-            // 判断逻辑
-            if (user.empty() || pwd.empty())
-            {
-                resp->set_status_code("400");
-                resp->append_output_body("Error: Missing User or Password in Header.");
-                return;
-            }
-
-            // 调用数据库
-            if (db::DatabaseManager::get_instance().register_user(user, pwd))
-            {
-                resp->append_output_body("Register success for: " + user);
-            }
-            else
-            {
-                resp->set_status_code("409");
-                resp->append_output_body("Register failed: User exists or Database error.");
-            }
-        }
 
         void Router::handle_login(WFHttpTask *task)
         {

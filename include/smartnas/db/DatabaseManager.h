@@ -3,6 +3,7 @@
 #include <string>
 #include <mutex>
 #include <vector>
+#include <functional>
 #include "smartnas/core/FileMetadata.h"
 #include "smartnas/core/User.h"
 
@@ -21,21 +22,27 @@ namespace smartnas
             bool init(const std::string &db_path);
 
             // --- 用户相关 ---
-            bool register_user(const std::string &username, const std::string &password);
+            bool configure_single_owner(const std::string &configured_owner, const std::string &initial_password);
+            bool is_owner(const std::string &username) const { return !owner_.empty() && username == owner_; }
+            const std::string &owner_name() const { return owner_; }
             bool authenticate_user(const std::string &username, const std::string &password);
 
             // --- 文件元数据、查询与变更 ---
             bool save_file_metadata(const core::FileMetadata &meta);
+            bool folder_exists(const std::string &username, const std::string &path);
             bool update_file_summary(const std::string &owner, const std::string &hash, const std::string &summary);
             bool update_file_tags(const std::string &owner, const std::string &hash, const std::string &tags);
             bool get_file_metadata(const std::string &hash, core::FileMetadata &out_meta);
             bool get_user_file_metadata(const std::string &username, const std::string &hash, core::FileMetadata &out_meta);
-            bool delete_file_metadata(const std::string &hash, const std::string &username);
+            enum class PurgeResult { Success, NotFound, Error };
+            // The callback must not call DatabaseManager: the transaction lock is held.
+            PurgeResult purge_deleted_file(const std::string &hash, const std::string &username,
+                                           const std::function<bool()> &remove_content);
             bool soft_delete_file_metadata(const std::string &hash, const std::string &username);
-            bool restore_file_metadata(const std::string &hash, const std::string &username);
+            enum class RestoreResult { Success, Conflict, NotFound, Error };
+            RestoreResult restore_file_metadata(const std::string &hash, const std::string &username);
             bool rename_file(const std::string &username, const std::string &hash, const std::string &new_name);
             bool move_file(const std::string &username, const std::string &hash, const std::string &directory);
-            int count_file_references(const std::string &hash);
             bool exists(const std::string &hash);
             bool user_has_file(const std::string &username, const std::string &hash);
             std::vector<core::FileMetadata> get_user_files(const std::string &username, const std::string &directory = "/", bool include_deleted = false);
@@ -51,14 +58,13 @@ namespace smartnas
             bool create_folder(const std::string &username, const std::string &path);
             bool delete_folder(const std::string &username, const std::string &path);
             bool move_folder(const std::string &username, const std::string &path, const std::string &new_path);
-            std::vector<core::FolderMetadata> get_user_folders(const std::string &username);
+            std::vector<core::FolderMetadata> get_user_folders(const std::string &username, const std::string &directory = "");
 
-            // --- 分享 ---
-            bool create_share(const std::string &token, const std::string &username, const std::string &hash, long long expires_at);
-            bool get_share(const std::string &token, core::ShareMetadata &out_share);
 
         private:
             DatabaseManager() : db_(nullptr) {}
+            bool create_owner(const std::string &username, const std::string &password);
+            std::string owner_;
             sqlite3 *db_;
             std::mutex mtx_;
         };

@@ -32,18 +32,30 @@
             });
         }
 
-        async function uploadRequest(url, options, stage) {
+        async function uploadRequest(url, options, stage, timeoutMs = 120000) {
             for (let attempt = 0; ; attempt++) {
+                options.signal.throwIfAborted();
+                const controller = new AbortController();
+                const cancel = () => controller.abort();
+                let timedOut = false;
+                options.signal.addEventListener('abort', cancel, {once: true});
+                const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+                let retryError;
                 try {
-                    const response = await fetch(url, options);
+                    const response = await fetch(url, {...options, signal: controller.signal});
                     const retryable = response.status === 429 || response.status >= 500;
                     try { return await readUploadResponse(response, stage); }
                     catch (error) { error.retryable = retryable; throw error; }
                 } catch (error) {
-                    if (options.signal.aborted || error.name === 'AbortError' ||
-                        error.retryable === false || attempt >= 2) throw error;
-                    await uploadDelay(500 * (2 ** attempt), options.signal);
+                    if (options.signal.aborted) throw new DOMException('Upload cancelled', 'AbortError');
+                    retryError = timedOut ? new Error(`${stage}超时，请检查网络或重试续传`) : error;
+                    if ((!timedOut && (error.name === 'AbortError' || error.retryable === false)) || attempt >= 2)
+                        throw retryError;
+                } finally {
+                    clearTimeout(timer);
+                    options.signal.removeEventListener('abort', cancel);
                 }
+                if (retryError) await uploadDelay(500 * (2 ** attempt), options.signal);
             }
         }
 
@@ -98,14 +110,14 @@
                 workers = Array.from({length: Math.min(concurrency, missing.length)}, worker);
                 await Promise.all(workers);
                 status('合并、校验并提交…');
-                await uploadRequest(`${API_BASE}/api/upload/merge`, {
+                const committed = await uploadRequest(`${API_BASE}/api/upload/merge`, {
                     method: 'POST', signal,
                     headers: {...auth, 'File-Name': encodeURIComponent(file.name), 'File-Hash': hash,
                         'Total-Chunks': total, 'File-Size': file.size, Directory: encodeURIComponent(directory)}
-                }, '提交文件');
+                }, '提交文件', 900000);
                 showToast(init.status === 'exists' ? '秒传完成' : '上传完成');
                 fetchFileList();
-                if (isSummarizableFile(file.name)) startSummarizeByHash(hash, {silent: true});
+                if (committed.needsSummary !== false && isSummarizableFile(file.name)) startSummarizeByHash(hash, {silent: true});
             } catch (error) {
                 const cancelled = signal.aborted;
                 controller.abort();

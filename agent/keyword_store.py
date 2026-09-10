@@ -1,4 +1,6 @@
 import json
+import hashlib
+import threading
 import sqlite3
 import time
 from typing import Any, Dict, List, Optional
@@ -8,6 +10,7 @@ from .rag_store import load_vector_chunks, vector_namespace_dir
 
 
 keyword_index_cache: Dict[str, Dict[str, Any]] = {}
+_rebuild_lock = threading.Lock()
 
 
 def keyword_db_path(token: str):
@@ -125,9 +128,15 @@ def mark_keyword_index_dirty(token: str, reason: str = "vector index changed") -
     keyword_index_cache.pop(token, None)
 
 
-def rebuild_keyword_index(token: str) -> Dict[str, int]:
+def rebuild_keyword_index(token: str, file_hash: Optional[str] = None) -> Dict[str, int]:
+    with _rebuild_lock:
+        return _rebuild_keyword_index(token, file_hash)
+
+
+def _rebuild_keyword_index(token: str, file_hash: Optional[str] = None) -> Dict[str, int]:
+    target_hash = file_hash
     metadata = _metadata_by_hash(token)
-    chunks = load_vector_chunks(token)
+    chunks = load_vector_chunks(token, file_hash) if file_hash else load_vector_chunks(token)
     rows = []
     for chunk in chunks:
         file_hash = chunk.get("hash")
@@ -147,38 +156,45 @@ def rebuild_keyword_index(token: str) -> Dict[str, int]:
             }
         )
 
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["hash"], []).append(row)
     with _connect(token) as db:
         fts_available = _create_schema(db)
-        db.execute("DELETE FROM keyword_chunks")
-        if fts_available:
-            db.execute("DELETE FROM keyword_chunks_fts")
-        for row in rows:
-            db.execute(
-                """
-                INSERT INTO keyword_chunks
-                    (chunk_id, hash, filename, chunk_index, directory, summary, tags, text)
-                VALUES
-                    (:chunk_id, :hash, :filename, :chunk_index, :directory, :summary, :tags, :text)
-                """,
-                row,
-            )
+        db.execute("CREATE TABLE IF NOT EXISTS file_fingerprints (hash TEXT PRIMARY KEY, fingerprint TEXT)")
+        existing = dict(db.execute("SELECT hash,fingerprint FROM file_fingerprints"))
+        old_hashes = {row[0] for row in db.execute("SELECT DISTINCT hash FROM keyword_chunks")}
+        targets = {target_hash} if target_hash else old_hashes | grouped.keys()
+        changed = 0
+        for key in targets:
+            file_rows = grouped.get(key, [])
+            fingerprint = hashlib.sha256(json.dumps(file_rows, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            if file_rows and existing.get(key) == fingerprint:
+                continue
+            changed += 1
             if fts_available:
-                db.execute(
-                    """
-                    INSERT INTO keyword_chunks_fts
-                        (chunk_id, filename, directory, summary, tags, text)
-                    VALUES
-                        (:chunk_id, :filename, :directory, :summary, :tags, :text)
-                    """,
-                    row,
-                )
-        _set_meta(db, "dirty", False)
-        _set_meta(db, "reason", None)
+                db.execute("DELETE FROM keyword_chunks_fts WHERE chunk_id IN (SELECT chunk_id FROM keyword_chunks WHERE hash=?)", (key,))
+            db.execute("DELETE FROM keyword_chunks WHERE hash=?", (key,))
+            db.execute("DELETE FROM file_fingerprints WHERE hash=?", (key,))
+            if not file_rows:
+                continue
+            db.execute("INSERT INTO file_fingerprints VALUES (?,?)", (key, fingerprint))
+            db.executemany("""INSERT INTO keyword_chunks
+                (chunk_id,hash,filename,chunk_index,directory,summary,tags,text)
+                VALUES (:chunk_id,:hash,:filename,:chunk_index,:directory,:summary,:tags,:text)""", file_rows)
+            if fts_available:
+                db.executemany("""INSERT INTO keyword_chunks_fts
+                    (chunk_id,filename,directory,summary,tags,text)
+                    VALUES (:chunk_id,:filename,:directory,:summary,:tags,:text)""", file_rows)
+        count = db.execute("SELECT COUNT(*) FROM keyword_chunks").fetchone()[0]
+        dirty = bool(_get_meta(db, "dirty", True)) if target_hash else False
+        _set_meta(db, "dirty", dirty)
+        _set_meta(db, "reason", "partial update; full sync pending" if dirty else None)
         _set_meta(db, "updated_at", int(time.time()))
-        _set_meta(db, "indexed_chunks", len(rows))
+        _set_meta(db, "indexed_chunks", count)
         _set_meta(db, "fts_available", fts_available)
-    result = {"indexed_chunks": len(rows), "fts_available": fts_available}
-    keyword_index_cache[token] = {"checked_at": time.time(), **result, "dirty": False}
+    result = {"indexed_chunks": count, "fts_available": fts_available, "changed_files": changed}
+    keyword_index_cache[token] = {"checked_at": time.time(), **result, "dirty": dirty}
     return result
 
 

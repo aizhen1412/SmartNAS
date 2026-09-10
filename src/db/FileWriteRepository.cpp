@@ -11,7 +11,7 @@ namespace smartnas
         {
             std::lock_guard<std::mutex> lock(mtx_);
 
-            std::string sql = "INSERT INTO files (file_hash, file_name, file_size, storage_path, upload_time, owner, summary, tags, directory, deleted, deleted_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0);";
+            std::string sql = "INSERT INTO files (file_hash, file_name, file_size, storage_path, upload_time, owner, summary, tags, directory, deleted, deleted_time) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0 WHERE ?9='/' OR EXISTS(SELECT 1 FROM folders WHERE owner=?6 AND path=?9);";
 
             sqlite3_stmt *stmt;
             bool success = false;
@@ -30,7 +30,7 @@ namespace smartnas
 
                 if (sqlite3_step(stmt) == SQLITE_DONE)
                 {
-                    success = true;
+                    success = sqlite3_changes(db_) == 1;
                 }
                 else
                 {

@@ -70,8 +70,20 @@ namespace smartnas
                 send_json_error(resp, "Missing hash parameter", "400");
                 return;
             }
-            if (db::DatabaseManager::get_instance().restore_file_metadata(hash, username))
+            if (!is_sha256_hex(hash))
+            {
+                send_json_error(resp, "Invalid file hash", "400");
+                return;
+            }
+            // Serialize with upload's ownership check and publication, and purge.
+            std::lock_guard<std::mutex> content_lock(core::FileManager::content_mutex(hash));
+            const auto result = db::DatabaseManager::get_instance().restore_file_metadata(hash, username);
+            if (result == db::DatabaseManager::RestoreResult::Success)
                 send_json(resp, "{\"status\":\"success\"}");
+            else if (result == db::DatabaseManager::RestoreResult::Conflict)
+                send_json_error(resp, "A file with the same content already exists", "409");
+            else if (result == db::DatabaseManager::RestoreResult::Error)
+                send_json_error(resp, "File restore failed; retry later", "500");
             else
             {
                 send_json_error(resp, "File not found", "404");
@@ -94,17 +106,27 @@ namespace smartnas
                 send_json_error(resp, "Missing hash parameter", "400");
                 return;
             }
+            if (!is_sha256_hex(hash))
+            {
+                send_json_error(resp, "Invalid file hash", "400");
+                return;
+            }
             auto &db = db::DatabaseManager::get_instance();
             std::lock_guard<std::mutex> content_lock(core::FileManager::content_mutex(hash));
-            if (db.delete_file_metadata(hash, username))
+            const auto result = db.purge_deleted_file(hash, username, [&] {
+                return core::FileManager::delete_file(hash + ".bin");
+            });
+            if (result == db::DatabaseManager::PurgeResult::Success)
             {
-                if (db.count_file_references(hash) == 0)
-                    core::FileManager::delete_file(hash + ".bin");
                 send_json(resp, "{\"status\":\"success\"}");
+            }
+            else if (result == db::DatabaseManager::PurgeResult::Error)
+            {
+                send_json_error(resp, "Permanent deletion failed; trash entry retained, retry later", "500");
             }
             else
             {
-                send_json_error(resp, "File not found", "404");
+                send_json_error(resp, "File not found in trash", "404");
             }
         }
 

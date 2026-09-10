@@ -17,5 +17,4 @@ namespace smartnas::api::detail
     void send_json(protocol::HttpResponse *response, const std::string &body, const std::string &status = "200");
     void send_json_error(protocol::HttpResponse *response, const std::string &message, const std::string &status);
     std::string normalize_dir(std::string dir);
-    std::string random_token();
 }

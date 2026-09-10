@@ -19,6 +19,11 @@ def fake_encode(texts):
 
 
 class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        scheduler = patch.object(metadata_store, "_scheduler", None)
+        scheduler.start()
+        self.addCleanup(scheduler.stop)
+
     def test_rrf_is_scale_independent_and_deduplicates_within_lane(self):
         a = {"hash": "a", "chunk_index": 0, "score": 999}
         b = {"hash": "b", "chunk_index": 0, "score": -50}
@@ -51,9 +56,11 @@ class PipelineTests(unittest.TestCase):
             core.return_value = [{"hash": "a", "name": "old.txt", "summary": "old", "directory": "/"}]
             first = metadata_store.search_metadata(["old.txt"], "token")
             self.assertEqual(first["results"][0]["source"], "exact")
+            encode.assert_not_called()
+            metadata_store.sync_metadata("token")
             calls = encode.call_count
             metadata_store.search_metadata(["old.txt"], "token")
-            self.assertEqual(encode.call_count - calls, 1)  # query only, document reused
+            self.assertEqual(encode.call_count - calls, 0)  # exact lookup needs no model
             core.return_value = [{"hash": "a", "name": "new.txt", "summary": "new", "directory": "/docs"}]
             updated = metadata_store.search_metadata(["new.txt"], "token")
             self.assertEqual(updated["results"][0]["directory"], "/docs")
@@ -71,7 +78,7 @@ class PipelineTests(unittest.TestCase):
             bob = metadata_store.search_metadata(["alice.txt"], "bob")
         self.assertEqual(alice["results"][0]["hash"], "alice")
         self.assertEqual(bob["results"], [])
-        self.assertEqual(alice["vector_error"], "offline")
+        self.assertIn("pending", alice["vector_error"])
 
     def test_reranker_rejects_invented_ids(self):
         candidates = [{"hash": "a", "text": "a"}, {"hash": "b", "text": "b"}]

@@ -55,12 +55,6 @@ namespace smartnas
                 "created_time INTEGER,"
                 "UNIQUE(owner, path));"
 
-                "CREATE TABLE IF NOT EXISTS shares ("
-                "token TEXT PRIMARY KEY,"
-                "file_hash TEXT,"
-                "owner TEXT,"
-                "expires_at INTEGER,"
-                "created_time INTEGER);"
 
                 "CREATE INDEX IF NOT EXISTS idx_files_owner_directory_deleted "
                 "ON files(owner, directory, deleted);"
@@ -71,9 +65,7 @@ namespace smartnas
                 "CREATE INDEX IF NOT EXISTS idx_files_owner_deleted_time "
                 "ON files(owner, deleted, upload_time DESC);"
                 "CREATE INDEX IF NOT EXISTS idx_files_hash "
-                "ON files(file_hash);"
-                "CREATE INDEX IF NOT EXISTS idx_shares_owner_hash "
-                "ON shares(owner, file_hash);";
+                "ON files(file_hash);";
             char *errMsg = nullptr;
             if (sqlite3_exec(db_, sql, nullptr, nullptr, &errMsg) != SQLITE_OK)
             {

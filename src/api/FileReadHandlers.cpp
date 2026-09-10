@@ -41,7 +41,7 @@ namespace smartnas
             if (!db::DatabaseManager::get_instance().get_user_file_metadata(user,
                 get_query_value(task->get_req()->get_request_uri(), "hash"), meta) || meta.deleted)
             { resp->set_status_code("404"); return; }
-            resp->append_output_body("{\"summary\":\"" + escape_json_string(meta.summary) + "\"}");
+            resp->append_output_body("{\"name\":\"" + escape_json_string(meta.filename) + "\",\"summary\":\"" + escape_json_string(meta.summary) + "\"}");
         }
 
         void Router::handle_transfer_ticket(WFHttpTask *task)
@@ -67,6 +67,13 @@ namespace smartnas
                 .set_payload_claim("purpose", jwt::claim(purpose))
                 .sign(jwt::algorithm::hs256{jwt_secret()});
             const std::string body = "{\"ticket\":\"" + ticket + "\",\"expiresIn\":900}";
+            if (purpose == "preview" && get_query_value(uri, "cookie") == "1")
+            {
+                std::string cookie = "smartnas_preview_" + hash + "=" + ticket +
+                    "; Path=/api/preview; HttpOnly; SameSite=Strict; Max-Age=900";
+                if (get_query_value(uri, "secure") == "1") cookie += "; Secure";
+                resp->add_header_pair("Set-Cookie", cookie);
+            }
             resp->append_output_body(body);
         }
 
@@ -76,12 +83,31 @@ namespace smartnas
             if (!user.empty()) return user;
             try
             {
-                const auto decoded = jwt::decode(get_query_value(req->get_request_uri(), "ticket"));
+                auto ticket = get_query_value(req->get_request_uri(), "ticket");
+                if (ticket.empty() && purpose == "preview" && is_sha256_hex(hash))
+                {
+                    protocol::HttpHeaderCursor cursor(req);
+                    std::string cookies;
+                    if (cursor.find("Cookie", cookies) || cursor.find("cookie", cookies))
+                    {
+                        std::istringstream stream(cookies);
+                        std::string part;
+                        const std::string key = "smartnas_preview_" + hash + "=";
+                        while (std::getline(stream, part, ';'))
+                        {
+                            const auto begin = part.find_first_not_of(" \t");
+                            if (begin != std::string::npos && part.compare(begin, key.size(), key) == 0)
+                                ticket = part.substr(begin + key.size());
+                        }
+                    }
+                }
+                const auto decoded = jwt::decode(ticket);
                 jwt::verify().allow_algorithm(jwt::algorithm::hs256{jwt_secret()})
                     .with_issuer("smartnas-transfer").verify(decoded);
                 if (decoded.get_payload_claim("hash").as_string() != hash ||
                     decoded.get_payload_claim("purpose").as_string() != purpose) return "";
-                return decoded.get_payload_claim("user").as_string();
+                const auto owner = decoded.get_payload_claim("user").as_string();
+                return db::DatabaseManager::get_instance().is_owner(owner) ? owner : "";
             }
             catch (...) { return ""; }
         }
@@ -122,7 +148,8 @@ namespace smartnas
             auto files = db::DatabaseManager::get_instance().get_file_page(username, directory, deleted,
                 get_query_value(uri, "q"), get_query_value(uri, "sort"), get_query_value(uri, "desc") != "0",
                 limit, offset, total, summaries);
-            auto folders = db::DatabaseManager::get_instance().get_user_folders(username);
+            auto folders = deleted ? std::vector<core::FolderMetadata>{} :
+                db::DatabaseManager::get_instance().get_user_folders(username, directory);
 
             // 4. 手动构造 JSON 字符串
             std::string json = "{\"total\":" + std::to_string(total) + ",\"summaries\":" + std::to_string(summaries) +
@@ -233,20 +260,8 @@ namespace smartnas
             }
 
             std::string uri = req->get_request_uri();
-            size_t pos = uri.find("hash=");
-            if (pos == std::string::npos)
-            {
-                resp->set_status_code("400");
-                resp->append_output_body("Missing hash parameter");
-                return;
-            }
-            std::string hash = uri.substr(pos + 5);
-
-            size_t amp_pos = hash.find("&");
-            if (amp_pos != std::string::npos)
-            {
-                hash = hash.substr(0, amp_pos);
-            }
+            const std::string hash = get_query_value(uri, "hash");
+            if (!is_sha256_hex(hash)) { send_json_error(resp, "Invalid file hash", "400"); return; }
 
             smartnas::core::FileMetadata meta;
             if (!smartnas::db::DatabaseManager::get_instance().get_user_file_metadata(current_user, hash, meta) || meta.deleted)
@@ -270,24 +285,8 @@ namespace smartnas
 
             // 2. 解析 Hash 参数 (建议封装成 get_query_params 工具函数)
             std::string uri = req->get_request_uri();
-            std::string hash = "";
-            size_t hash_pos = uri.find("hash=");
-            if (hash_pos != std::string::npos)
-            {
-                hash = uri.substr(hash_pos + 5);
-                size_t amp_pos = hash.find("&");
-                if (amp_pos != std::string::npos)
-                {
-                    hash = hash.substr(0, amp_pos);
-                }
-            }
-
-            if (hash.empty())
-            {
-                resp->set_status_code("400");
-                resp->append_output_body("Error: Missing hash parameter");
-                return;
-            }
+            const std::string hash = get_query_value(uri, "hash");
+            if (!is_sha256_hex(hash)) { send_json_error(resp, "Invalid file hash", "400"); return; }
 
             // 3. 从数据库获取元数据
             smartnas::core::FileMetadata meta;
@@ -422,6 +421,16 @@ namespace smartnas
                     content_type = "video/mp4";
                 else if (ext == "webm")
                     content_type = "video/webm";
+                else if (ext == "gif")
+                    content_type = "image/gif";
+                else if (ext == "webp")
+                    content_type = "image/webp";
+                else if (ext == "mp3")
+                    content_type = "audio/mpeg";
+                else if (ext == "wav")
+                    content_type = "audio/wav";
+                else if (ext == "m4a")
+                    content_type = "audio/mp4";
                 else if (ext == "pdf")
                     content_type = "application/pdf";
                 else if (ext == "txt")

@@ -57,9 +57,9 @@
                 userInfoDiv.innerHTML = `
                     <div class="flex items-center gap-3">
                         <div class="w-10 h-10 bg-gradient-to-br from-slate-800 to-slate-500 rounded-full flex items-center justify-center text-white font-bold shadow-sm">
-                            ${user[0].toUpperCase()}
+                            ${escapeHtml(user[0].toUpperCase())}
                         </div>
-                        <span class="hidden md:inline text-gray-800 font-bold">${user}</span>
+                        <span class="hidden md:inline text-gray-800 font-bold">${escapeHtml(user)}</span>
                         <button onclick="logout()" class="icon-btn" title="注销"><i class="fas fa-chevron-down"></i></button>
                     </div>
                 `;
@@ -70,7 +70,6 @@
             } else {
                 userInfoDiv.innerHTML = `
                     <button onclick="openModal('loginModal')" class="ghost-btn h-10 px-4 text-sm font-bold">登录</button>
-                    <button onclick="openModal('registerModal')" class="primary-btn h-10 px-4 text-sm font-bold">注册</button>
                 `;
                 document.getElementById('file-list').innerHTML = '<div class="p-8 text-center text-gray-400">请先登录以查看文件</div>';
             }
@@ -106,7 +105,7 @@
         // --- 核心逻辑：获取文件列表 ---
         async function submitLogin() {
             const user = document.getElementById('loginUser').value.trim();
-            const pwd = document.getElementById('loginPwd').value.trim();
+            const pwd = document.getElementById('loginPwd').value;
             if (!user || !pwd) {
                 showToast("用户名和密码不能为空", true);
                 return;
@@ -127,28 +126,6 @@
                 } else {
                     showToast("登录失败，请检查用户名或密码", true);
                 }
-            } catch (e) {
-                console.error(e);
-                showToast("网络请求失败", true);
-            }
-        }
-
-        async function submitRegister() {
-            const user = document.getElementById('regUser').value.trim();
-            const pwd = document.getElementById('regPwd').value.trim();
-            if (!user || !pwd) {
-                showToast("用户名和密码不能为空", true);
-                return;
-            }
-            try {
-                const response = await fetch(`${API_BASE}/register`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ user, password: pwd })
-                });
-                const msg = await response.text();
-                closeModal('registerModal');
-                showToast(response.ok ? "注册成功，请重新登录" : msg, !response.ok);
             } catch (e) {
                 console.error(e);
                 showToast("网络请求失败", true);

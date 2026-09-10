@@ -6,9 +6,13 @@ SmartNAS 是一个面向个人 NAS / 家庭服务器的智能网盘实验项目�
 
 ## 当前功能
 
+页面样式和图标均在本地提供，运行时不依赖外部 CDN，也不需要 Node。
+修改 HTML/JS 中的 Tailwind 类名后运行 `npm ci && npm run build:web`，将生成的
+`web/vendor/tailwind.min.css`、字体资源和许可证一起纳入版本管理。
+
 ### 网盘核心
 
-- 用户注册、登录和 JWT 鉴权。
+- 单用户个人 NAS：唯一使用者登录、JWT 鉴权，无开放注册。
 - 文件上传、下载、预览。
 - 大文件分片上传、断点续传和 SHA-256 合并校验。
 - Worker 增量哈希、分片失败重试、取消上传及速度显示。
@@ -16,7 +20,6 @@ SmartNAS 是一个面向个人 NAS / 家庭服务器的智能网盘实验项目�
 - 文件列表、目录浏览、文件夹创建。
 - 文件重命名、移动。
 - 回收站：删除、恢复、彻底删除。
-- 文件分享链接，支持过期时间。
 - 文件统计信息。
 - 文件名、摘要、AI 标签的简单搜索和分类。
 - SQLite 元数据存储，文件本体按内容 hash 存放在 `var/data`。
@@ -39,14 +42,13 @@ SmartNAS 是一个面向个人 NAS / 家庭服务器的智能网盘实验项目�
   - `json`
   - `html`
 - 图片和部分媒体文件支持基础 Markdown/元信息摘要 fallback。
-- 单文件同步生成摘要和分类标签。
 - 单文件异步摘要和标签任务。
 - 批量为缺失摘要或标签的文件创建任务。
 - 查看摘要和标签任务状态。
 - 查看文件转换后的 Markdown。
 - 基于文件内容进行问答。
 - 大文件问答自动切换为文件内 RAG，小文件直接使用全文。
-- 用户级持久化 FAISS 索引，并在查询时同步删除和重命名状态。
+- 按文件增量持久化向量与索引状态（SQLite），查询使用同版本内存 FAISS 快照，并同步删除和重命名状态。
 - 摘要任务持久化、按用户隔离，并支持去重、取消和重试。
 - 用户操作和完整 Agent 结果写入轮转 JSONL 审计日志。
 - Agent 统一检索问答，SSE 在来源核查完成后返回答案。
@@ -83,10 +85,12 @@ SmartNAS/
 
 ### 个人 NAS 的传输与资源控制
 
-- 上传默认 8 MiB 分片、4 并发；前端单文件上传，哈希在 Worker 中增量计算，不将整个大文件读入页面内存。瞬时网络错误和 429/5xx 最多尝试三次，认证/参数错误不重试。取消保留已传分片，重选同一文件恢复；取消客户端请求不保证终止已开始的服务端合并。
-- 分片先写临时文件再重命名。合并校验通过后 `fsync`、原子发布，元数据写入成功才清理分片并报告成功。同内容提交和永久删除共享进程内锁。仍采用顺序合并，没有宣称消除额外磁盘读写；仅支持一个 Core 进程管理同一数据目录。
-- Core 重启后需重新初始化上传，可复用已有分片。文件系统与 SQLite 不是跨系统事务：中断可能留下已发布但尚未入库的文件或临时文件，重传可修复；这不等于已有自动孤儿文件回收或断电零丢失保证。
-- 下载/预览先用登录 JWT 申请 `/api/transfer-ticket?hash=...&purpose=download|preview`，再由浏览器直接请求文件。凭证有效 15 分钟，绑定用户、文件和用途，不可用于其他 API；每次读取仍检查文件权限。已开始的下载不会因到期自动中断；到期后新建 Range 请求需要重新打开预览。部署反向代理时避免记录含 `ticket` 的完整 URL，并使用 HTTPS。
+- 上传默认 8 MiB 分片、4 并发；前端单文件上传，哈希在 Worker 中增量计算，不将整个大文件读入页面内存。单次初始化/分片请求超时为 120 秒，合并请求为 15 分钟，覆盖读取响应体阶段。超时、瞬时网络错误和 429/5xx 最多尝试三次，每次使用独立取消信号；认证/参数错误和主动取消不重试。取消保留已传分片，重选同一文件恢复；取消客户端请求不保证终止已开始的服务端合并。
+- 分片通过 `pwrite` 写入单个 `.uploads/<会话ID>/data.part`，不同偏移可并发写入；数据同步后才持久化完成标记。提交完整读取临时文件进行 SHA-256 校验，经硬链接和原子重命名发布，不再把所有分片复制成第二份完整文件。元数据成功入库后才移除临时链接；发布后的文件禁止再通过分片覆盖。目录存在性检查与元数据插入在同一 SQL 语句中完成，目录失效返回 409，可换目录重试。仅支持一个 Core 进程管理同一数据目录。
+- 秒传同时检查数据库归属、物理文件存在性和大小；文件丢失或大小异常时允许重新上传，经 SHA-256 校验后恢复本体，不新增重复记录、不改变原文件名、目录、摘要和标签。已有摘要时网页不自动重新生成；批量脚本仍可显式 `--force-summary`。秒传不逐次完整计算磁盘文件哈希，同大小内容损坏不在本次快速检查范围内。
+- Core 重启后需重新初始化上传，新格式可从持久化完成标记恢复；改变分片大小会重建未发布的上传。旧版未完成分片不会导入新格式，升级后需重选文件重新上传。启动和后续上传初始化触发过期扫描（间隔至少 10 分钟）：只清理超过 7 天未活动的已识别上传临时数据及旧版临时分片，跳过正在处理的会话、未知文件和符号链接；不会删除最终 `.bin` 文件。无上传且不重启时不会定时唤醒磁盘清理。
+- 文件系统与 SQLite 不是跨系统事务：中断仍可能留下已发布但尚未入库的 `.bin` 文件，重传可修复；没有自动最终孤儿文件回收或断电零丢失保证。单文件方案减少一次完整写入，但仍保留一次完整校验读取，实际吞吐需在 NAS 上实测。
+- 下载/预览先用登录 JWT 申请 `/api/transfer-ticket?hash=...&purpose=download|preview`，再由浏览器直接请求文件。凭证有效 15 分钟，绑定用户、文件和用途，不可用于其他 API；每次读取仍检查文件权限。已开始的下载不会因到期自动中断；预览使用独立页面，在到期前两分钟通过登录 JWT 续签单文件 HttpOnly Cookie，媒体 URL 不变，不因正常续期重置进度。恢复网络或页面重新可见时也检查续期；登录本身过期则提示重新登录，浏览器支持的音视频格式才可直接播放。旧式带 ticket 的直接预览 URL 不自动续期。部署反向代理时避免记录含 `ticket` 的完整 URL，并使用 HTTPS。
 - `/api/list` 默认每页 100，最多 200；支持 `limit`、`offset`、`sort=name|size|time`、`desc=0|1`、`q`、`dir`、`deleted=1`。返回筛选总数、当前页已摘要数及最多 180 字摘要预览；完整摘要走 `/api/file-info?hash=...`。`/api/v1/files/all` 仍用于 Agent 全量元数据同步。子目录列表暂未分页，深分页采用 OFFSET。
 - `embedding_threads=2`、`embedding_batch_size=8` 控制本地模型 CPU 线程和批大小；后台并发沿用 `summary_worker_count`，个人 NAS 建议保持 1。侧栏可暂停/恢复当前用户后台 AI，在处理阶段或 embedding 批次边界生效，不抢占已经执行的转换、远程模型调用或磁盘操作；暂停状态重启后清空，前台问答不暂停。这不是严格的带宽/内存配额。
 
@@ -126,6 +130,24 @@ pip install -r scripts/requirements-agent.txt
 Agent 依赖包括 FastAPI、Uvicorn、requests、MarkItDown、Pillow、sentence-transformers、FAISS 等。
 
 ## 启动
+
+### 单用户初始化与兼容
+
+现有数据库只有一个账号时，自动沿用该账号及原密码，无需重新初始化。文件、摘要、索引和任务的归属字段继续保留以兼容原数据，不执行删除或合并。
+
+全新安装需在 NAS 本机初始化唯一使用者（默认用户名 `owner`）：
+
+```bash
+export SMARTNAS_OWNER=owner
+read -rsp '设置 NAS 登录密码（至少 12 字节）: ' SMARTNAS_OWNER_PASSWORD
+export SMARTNAS_OWNER_PASSWORD
+./scripts/start_smartnas.sh
+unset SMARTNAS_OWNER_PASSWORD
+```
+
+初始密码只从环境变量读取，哈希写入数据库，不放入配置文件；现有账号不会被这个变量重置密码。普通启动不需要再次设置初始密码。没有账号且未提供合格初始密码时，Core 拒绝启动，不开放网络注册或默认密码。
+
+旧数据库存在多个账号时，必须通过 `SMARTNAS_OWNER` 或配置项 `owner` 明确选择一个已有账号，否则 Core 拒绝启动。未选账号的登录、旧 JWT、下载凭证均不可用，原数据保留，不自动转给选中账号。切换配置后应同时重启 Core 和 Agent，清除 Agent 的短期身份缓存。日常 UI 不提供切换账号或创建账号功能，退出登录仅用于锁定访问。
 
 推荐使用一键脚本：
 
@@ -182,15 +204,19 @@ cmake --build build
 python3 scripts/agent_service.py
 ```
 
+## 流程精简与旧接口迁移
+
+文件分享已移除，旧分享链接不再可用。新库不再创建 `shares` 表；旧库的表和记录保留但不再读取，不影响文件本体。
+
+所有上传统一为 `init → chunk → merge`：小文件使用一个分片，空文件使用零分片并直接合并。旧 `POST /upload` 已移除。摘要统一调用 `POST /api/agent/summarize/start`，再查询任务状态，旧同步接口已移除。网页和批量上传脚本已适配。
+
 ## 常用接口
 
 ### 核心服务
 
 - `GET /`：Web UI。
 - `GET /ping`：健康检查。
-- `POST /register`：注册。
-- `POST /login`：登录。
-- `POST /upload`：普通上传。
+- `POST /login`：唯一使用者登录；原 `/register` 接口已移除。
 - `GET /api/upload/init`：分片上传初始化。
 - `POST /api/upload/chunk`：上传分片。
 - `POST /api/upload/merge`：合并分片。
@@ -205,8 +231,6 @@ python3 scripts/agent_service.py
 - `GET /api/folders`：列出目录。
 - `POST /api/folders`：创建目录。
 - `GET /api/stats`：统计信息。
-- `POST /api/share/create`：创建分享链接。
-- `GET /share/{token}`：通过分享链接下载。
 - `GET /api/v1/files/search`：搜索文件。
 - `GET /api/v1/files/all`：列出当前用户所有未删除文件，供 Agent 递归同步。
 - `GET /api/v1/me`：返回当前 JWT 对应的用户身份。
@@ -216,12 +240,12 @@ python3 scripts/agent_service.py
 ### Agent 服务
 
 - `GET /api/agent/health`：Agent 健康检查和 DeepSeek/RAG 状态。
-- `POST /api/agent/summarize`：同步生成摘要。
-- `POST /api/agent/summarize/start`：异步生成摘要。
+- `POST /api/agent/summarize/start`：统一创建后台摘要任务，返回任务 ID，通过状态接口获取结果。
 - `GET /api/agent/summarize/status/{task_id}`：查询任务状态。
 - `GET /api/agent/summarize/tasks`：查询最近任务。
 - `POST /api/agent/summarize/cancel/{task_id}`：取消任务。
-- `POST /api/agent/summarize/retry/{task_id}`：重试失败或已取消任务。
+- `POST /api/agent/summarize/retry/{task_id}`：重试失败、部分完成或取消任务，只执行未完成阶段。
+- `POST /api/agent/index/rebuild/retry/{task_id}`：重试索引任务失败的文件或关键词阶段。
 - `POST /api/agent/summarize/missing`：为缺失摘要的文件创建任务。
 - `GET /api/agent/markdown/{file_hash}`：查看转换后的 Markdown。
 - `POST /api/agent/file_qa`：针对单个文件问答。
@@ -236,8 +260,8 @@ python3 scripts/agent_service.py
 - JWT secret 优先从 `SMARTNAS_JWT_SECRET` 读取；未配置时会生成进程临时 secret，重启后旧 token 失效。
 - 密码存储已从裸 SHA-256 升级为带 salt 的 PBKDF2-HMAC-SHA256；旧账号会在成功登录后自动迁移。
 - 下载、Agent 转换和前端 hash 计算仍有大文件内存压力。
-- 分片上传已有 hash、index、大小和用户会话校验；后续仍可补持久化上传会话与限速。
-- 回收站和分享仍需要进一步完善权限边界。
+- 分片上传已有 hash、index、大小校验、持久化断点、临时数据过期清理；尚未实现带宽限速。
+- 回收站仍需要持续验证恢复、永久删除及异常存储场景。
 - Agent 聊天会优先使用 RAG 原文片段检索；如果向量依赖、embedding 模型或索引不可用，则回退到摘要关键词搜索。
 - 图片摘要目前主要依赖元信息或 fallback，真正的 OCR / 视觉模型理解仍属于后续功能。
 - 默认审计日志会截断长内容，并尝试使用 `0600` 权限；如果显式设置 `SMARTNAS_AUDIT_LOG_FULL_CONTENT=1`，会保存完整问答、Markdown 提取结果和模型输出。
@@ -247,7 +271,6 @@ python3 scripts/agent_service.py
 ### 近期
 
 - 修复高优先级安全问题：路径校验、上传归属、删除文件访问、JWT/密码安全。
-- 分享管理：查看、撤销、设置密码、下载次数限制。
 - 大文件流式下载、流式 hash、Agent 流式转换。
 - 目录递归操作：递归移动、删除、恢复、统计。
 - UI 继续简化，减少重复按钮，提升移动端体验。

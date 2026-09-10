@@ -14,7 +14,6 @@ namespace smartnas
 
         private:
             static void handle_ping(protocol::HttpRequest *req, protocol::HttpResponse *resp);
-            static void handle_upload(WFHttpTask *server_task);
             static void handle_upload_init(WFHttpTask *task);
             static void handle_upload_chunk(WFHttpTask *task);
             static void handle_upload_merge(WFHttpTask *task);
@@ -26,7 +25,6 @@ namespace smartnas
             static std::string get_authenticated_user(protocol::HttpRequest *req);
             static void serve_file_with_range(WFHttpTask *task, const std::string &hash, const smartnas::core::FileMetadata &meta, bool is_download);
             static void handle_not_found(protocol::HttpResponse *resp);
-            static void handle_register(WFHttpTask *task);
             static void handle_login(WFHttpTask *task);
             static void handle_list_files(WFHttpTask *task);
             static void handle_file_info(WFHttpTask *task);
@@ -50,8 +48,6 @@ namespace smartnas
             static void handle_move_folder(WFHttpTask *task);
             static void handle_delete_folder(WFHttpTask *task);
             static void handle_stats(WFHttpTask *task);
-            static void handle_create_share(WFHttpTask *task);
-            static void handle_share_download(WFHttpTask *task);
         };
 
     } // namespace api

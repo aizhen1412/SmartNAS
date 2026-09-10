@@ -13,6 +13,7 @@
 #include <fstream>
 #include <sstream>
 #include <map>
+#include <set>
 #include <cstdlib>
 #include <algorithm>
 #include <cctype>
@@ -91,6 +92,10 @@ namespace smartnas
             const std::string uri = req->get_request_uri();
             const auto &config = smartnas::config::AppConfig::get_instance();
             const std::map<std::string, std::pair<std::string, std::string>> assets = {
+                {"/assets/vendor/tailwind.min.css", {config.web_path("vendor/tailwind.min.css").string(), "text/css; charset=utf-8"}},
+                {"/assets/vendor/fontawesome/css/all.min.css", {config.web_path("vendor/fontawesome/css/all.min.css").string(), "text/css; charset=utf-8"}},
+                {"/assets/preview.html", {config.web_path("preview.html").string(), "text/html; charset=utf-8"}},
+                {"/assets/js/preview.js", {config.web_path("js/preview.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/css/app.css", {config.web_path("css/app.css").string(), "text/css; charset=utf-8"}},
                 {"/assets/js/state.js", {config.web_path("js/state.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/js/core.js", {config.web_path("js/core.js").string(), "application/javascript; charset=utf-8"}},
@@ -102,7 +107,24 @@ namespace smartnas
                 {"/assets/js/chat.js", {config.web_path("js/chat.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/js/bootstrap.js", {config.web_path("js/bootstrap.js").string(), "application/javascript; charset=utf-8"}},
             };
-            const auto asset = assets.find(uri);
+            const auto url = uri.substr(0, uri.find('?'));
+            const std::string font_prefix = "/assets/vendor/fontawesome/webfonts/";
+            if (url.rfind(font_prefix, 0) == 0) {
+                const auto name = url.substr(font_prefix.size());
+                const std::set<std::string> names = {"fa-solid-900", "fa-regular-400", "fa-brands-400", "fa-v4compatibility"};
+                const auto dot = name.rfind('.');
+                if (dot == std::string::npos || !names.count(name.substr(0, dot)) ||
+                    (name.substr(dot) != ".woff2" && name.substr(dot) != ".ttf")) {
+                    resp->set_status_code("404"); return;
+                }
+                std::ifstream font(config.web_path("vendor/fontawesome/webfonts/" + name), std::ios::binary);
+                if (!font) { resp->set_status_code("404"); return; }
+                std::stringstream buffer; buffer << font.rdbuf();
+                resp->add_header_pair("Content-Type", name.substr(dot) == ".woff2" ? "font/woff2" : "font/ttf");
+                resp->add_header_pair("Cache-Control", "public, max-age=86400");
+                resp->append_output_body(buffer.str()); return;
+            }
+            const auto asset = assets.find(url);
             if (asset == assets.end())
             {
                 resp->set_status_code("404");

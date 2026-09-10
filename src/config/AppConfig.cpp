@@ -74,6 +74,8 @@ namespace smartnas::config
         };
 
         core_host_ = string_value(json, "core_host", core_host_);
+        owner_ = env_value("SMARTNAS_OWNER");
+        if (owner_.empty()) owner_ = string_value(json, "owner", "");
         agent_host_ = string_value(json, "agent_host", agent_host_);
         jwt_secret_ = env_value("SMARTNAS_JWT_SECRET");
         if (jwt_secret_.empty())

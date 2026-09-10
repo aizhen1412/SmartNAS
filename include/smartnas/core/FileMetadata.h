@@ -29,14 +29,6 @@ namespace smartnas
             long long created_time;
         };
 
-        struct ShareMetadata
-        {
-            std::string token;
-            std::string file_hash;
-            std::string owner;
-            long long expires_at;
-            std::string filename;
-        };
 
     } // namespace core
 } // namespace smartnas

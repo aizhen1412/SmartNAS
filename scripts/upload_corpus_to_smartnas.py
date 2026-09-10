@@ -48,24 +48,7 @@ def login(base_url: str, username: str, password: str) -> str:
     if status == 200 and data.get("token"):
         return data["token"]
 
-    register_status, _ = request_json(
-        f"{base_url}/register",
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        data=payload,
-    )
-    if register_status not in {200, 409}:
-        raise RuntimeError(f"register failed: HTTP {register_status}")
-
-    status, data = request_json(
-        f"{base_url}/login",
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        data=payload,
-    )
-    if status != 200 or not data.get("token"):
-        raise RuntimeError(f"login failed after register: HTTP {status} {data}")
-    return data["token"]
+    raise RuntimeError(f"owner login failed: HTTP {status}; initialize the owner on the NAS first")
 
 
 def create_folder(base_url: str, token: str, directory: str) -> None:
@@ -92,7 +75,7 @@ def sha256_file(path: Path) -> str:
 def upload_file(base_url: str, token: str, path: Path, name: str, directory: str, chunk_size: int) -> dict:
     size = path.stat().st_size
     file_hash = sha256_file(path)
-    total_chunks = max(1, math.ceil(size / chunk_size))
+    total_chunks = math.ceil(size / chunk_size)
     init_url = (
         f"{base_url}/api/upload/init?hash={file_hash}&total={total_chunks}"
         f"&size={size}&chunkSize={chunk_size}"
@@ -135,7 +118,8 @@ def upload_file(base_url: str, token: str, path: Path, name: str, directory: str
     status, data = request_json(f"{base_url}/api/upload/merge", method="POST", headers=headers)
     if status != 200:
         raise RuntimeError(f"merge failed for {path}: HTTP {status} {data}")
-    return {"hash": file_hash, "size": size, "chunks": total_chunks, "message": data.get("message", "")}
+    return {"hash": file_hash, "size": size, "chunks": total_chunks, "message": data.get("message", ""),
+            "needs_summary": data.get("needsSummary", True)}
 
 
 def list_files(base_url: str, token: str) -> list[dict]:
@@ -194,7 +178,7 @@ def main() -> int:
             create_folder(args.base_url, token, directory)
             result = upload_file(args.base_url, token, path, path.name, directory, args.chunk_size)
             uploaded.append({"path": str(rel), "directory": directory, **result})
-            if not args.no_summarize and path.suffix.lower() in SUMMARIZABLE_EXTENSIONS:
+            if not args.no_summarize and (args.force_summary or result["needs_summary"]) and path.suffix.lower() in SUMMARIZABLE_EXTENSIONS:
                 status, task = start_summary(args.agent_url, token, result["hash"], args.force_summary)
                 if status == 200:
                     summary_tasks.append({"path": str(rel), "hash": result["hash"], "task": task.get("id")})

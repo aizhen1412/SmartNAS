@@ -6,7 +6,7 @@ SmartNAS 由三个运行层组成：
 
 ```text
 Browser
-  ├── Core HTTP : 文件、目录、认证、分享、静态页面
+  ├── Core HTTP : 文件、目录、认证、静态页面
   └── Agent HTTP: 对话、摘要、文件问答、RAG
 
 Core (C++ / Workflow / SQLite)
@@ -55,13 +55,12 @@ Core 是数据和权限的唯一事实来源。Agent 不直接读取 Core 数据
 - `include/smartnas/api/Router.h`：Core 路由 facade 和 handler 声明。
 - `src/api/Router.cpp`：CORS、JWT 身份解析和 URI 分发。
 - `src/api/RouterInternal.h`：API 层私有工具声明，不暴露给其他模块。
-- `src/api/RouterInternal.cpp`：查询参数、JSON 校验、目录规范化、随机 token 和动态 JWT secret。
-- `src/api/AuthHandlers.cpp`：注册与登录。
-- `src/api/UploadHandlers.cpp`：普通上传、分片初始化、分片写入、合并与 hash 校验。
+- `src/api/RouterInternal.cpp`：查询参数、JSON 校验、目录规范化、动态 JWT secret。
+- `src/api/AuthHandlers.cpp`：唯一使用者登录，无网络注册入口。
+- `src/api/UploadHandlers.cpp`：统一分片上传：初始化、分片写入、合并与 hash 校验。
 - `src/api/FileReadHandlers.cpp`：列表、下载、预览、Range 响应和 Agent 全量文件接口。
 - `src/api/FileMutationHandlers.cpp`：删除、恢复、永久删除、重命名、移动和统计。
 - `src/api/FolderHandlers.cpp`：文件夹创建、重命名、移动、删除和列表。
-- `src/api/ShareHandlers.cpp`：分享链接创建和公共下载。
 - `src/api/AgentMetadataHandlers.cpp`：供 Agent 使用的文件搜索、摘要和标签写回接口。
 - `src/api/StaticHandlers.cpp`：首页、前端 CSS/JS、hash-wasm 和浏览器运行时配置。
 
@@ -69,7 +68,7 @@ Core 是数据和权限的唯一事实来源。Agent 不直接读取 Core 数据
 
 - `include/smartnas/core/FileManager.h`：文件与分片存储接口。
 - `src/core/FileManager.cpp`：配置驱动的数据路径、文件读写、分片合并、合并期 SHA-256、删除和范围读取。
-- `include/smartnas/core/FileMetadata.h`：文件、文件夹和分享元数据结构。
+- `include/smartnas/core/FileMetadata.h`：文件和文件夹元数据结构。
 - `include/smartnas/core/User.h`：用户数据结构。
 - `include/smartnas/utils/HashUtil.h`：hash 与 URL 解码接口。
 - `src/utils/HashUtil.cpp`：OpenSSL SHA-256 和 URL 解码实现。
@@ -78,13 +77,12 @@ Core 是数据和权限的唯一事实来源。Agent 不直接读取 Core 数据
 
 - `include/smartnas/db/DatabaseManager.h`：兼容 facade；调用方不依赖具体 repository 文件。
 - `src/db/DatabaseManager.cpp`：连接生命周期、schema 创建和迁移。
-- `src/db/UserRepository.cpp`：注册和密码认证 SQL。
+- `src/db/UserRepository.cpp`：本机首次启动初始化唯一使用者、兼容旧账号选择及密码认证 SQL。
 - `src/db/FileWriteRepository.cpp`：文件元数据、摘要和标签写入。
 - `src/db/FileLookupRepository.cpp`：单文件、归属、存在性和引用计数查询。
 - `src/db/FileQueryRepository.cpp`：目录列表、全量列表、回收站、搜索和容量统计。
 - `src/db/FileMutationRepository.cpp`：文件删除、恢复、重命名和移动。
 - `src/db/FolderRepository.cpp`：文件夹写入、空目录删除和目录树事务移动。
-- `src/db/ShareRepository.cpp`：分享 token 写入和查询。
 
 ## 4. Agent 文件说明
 
@@ -106,7 +104,7 @@ Agent 更详细的接口和缓存说明见 [agent-service.md](agent-service.md)�
 - `web/css/app.css`：SmartNAS 页面样式与响应式布局。
 - `web/js/core.js`：运行时配置、认证、全局状态和通用 UI。
 - `web/js/files.js`：文件列表、排序、面包屑、图标和操作菜单渲染。
-- `web/js/upload.js`：登录注册提交、SHA-256、分片和并发上传。
+- `web/js/upload.js`：Worker SHA-256、分片和并发上传。
 - `web/js/operations.js`：下载、预览、摘要任务和文件/文件夹变更。
 - `web/js/file-qa.js`：Markdown 查看和单文件流式问答。
 - `web/js/chat.js`：右侧 Agent 对话、停止生成和 SSE 消费。
@@ -131,7 +129,7 @@ Agent 配置优先级为：环境变量 > `config/config.json` > 代码默认值
 
 ### 上传
 
-浏览器读取 `/api/config` → 计算 SHA-256 → 查询缺失分片 → 并发上传 → Core 合并时同步校验 → 写入 SQLite → 浏览器静默提交 Agent 摘要任务。
+浏览器读取 `/api/config` → Worker 计算 SHA-256 → 查询持久化断点 → 分片并发按偏移写单临时文件 → Core 完整读取校验 SHA-256 → 硬链接与原子重命名发布 → 校验目标目录并写入 SQLite → 清理临时链接 → 浏览器静默提交 Agent 摘要任务。
 
 ### 单文件问答
 

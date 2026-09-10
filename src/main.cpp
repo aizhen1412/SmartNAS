@@ -6,6 +6,7 @@
 #include "smartnas/config/AppConfig.h"
 #include <cstdlib>
 #include <filesystem>
+#include "smartnas/core/UploadStore.h"
 
 int main(int argc, char **argv)
 {
@@ -25,6 +26,14 @@ int main(int argc, char **argv)
         std::cerr << "数据库初始化失败！" << std::endl;
         return -1;
     }
+
+    const char *initial_password = std::getenv("SMARTNAS_OWNER_PASSWORD");
+    if (!smartnas::db::DatabaseManager::get_instance().configure_single_owner(
+            config.owner(), initial_password ? initial_password : ""))
+        return -1;
+    unsetenv("SMARTNAS_OWNER_PASSWORD");
+    try { smartnas::core::cleanup_uploads(); }
+    catch (const std::exception &error) { std::cerr << "Upload cleanup skipped: " << error.what() << std::endl; }
 
     WFHttpServer server(smartnas::api::Router::process);
     const unsigned short port = config.core_port();

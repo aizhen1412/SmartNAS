@@ -1,5 +1,6 @@
 #include "smartnas/api/Router.h"
 #include "RouterInternal.h"
+#include "smartnas/db/DatabaseManager.h"
 #include "workflow/HttpUtil.h"
 #include <jwt-cpp/jwt.h>
 #include <iostream>
@@ -54,7 +55,8 @@ namespace smartnas
                                     .with_issuer("smartnas");
                 verifier.verify(decoded);
 
-                return decoded.get_payload_claim("user").as_string();
+                const auto user = decoded.get_payload_claim("user").as_string();
+                return db::DatabaseManager::get_instance().is_owner(user) ? user : "";
             }
             catch (const std::exception &e)
             {
@@ -115,10 +117,6 @@ namespace smartnas
             {
                 handle_ping(req, resp);
             }
-            else if (uri == "/upload" && method == "POST")
-            {
-                handle_upload(server_task);
-            }
             else if (uri.rfind("/api/upload/init", 0) == 0 && method == "GET")
             {
                 handle_upload_init(server_task);
@@ -142,10 +140,6 @@ namespace smartnas
             else if (uri.rfind("/api/preview", 0) == 0 && (method == "GET" || method == "HEAD"))
             {
                 handle_preview(server_task);
-            }
-            else if (uri == "/register" && method == "POST")
-            {
-                handle_register(server_task);
             }
             else if (uri == "/login" && method == "POST")
             {
@@ -210,14 +204,6 @@ namespace smartnas
             else if (uri.rfind("/api/stats", 0) == 0 && method == "GET")
             {
                 handle_stats(server_task);
-            }
-            else if (uri.rfind("/api/share/create", 0) == 0 && method == "POST")
-            {
-                handle_create_share(server_task);
-            }
-            else if (uri.rfind("/share/download", 0) == 0 && method == "GET")
-            {
-                handle_share_download(server_task);
             }
             else if (uri.rfind("/api/v1/files/search", 0) == 0 && method == "GET")
             {

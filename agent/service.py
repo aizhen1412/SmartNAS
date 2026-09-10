@@ -5,7 +5,8 @@ from starlette.concurrency import run_in_threadpool
 from .chat_service import answer_question
 from .rag_pipeline import grounded_answer
 from .query_planner import plan_query
-from .metadata_store import search_metadata
+from .metadata_store import search_metadata, sync_metadata, set_sync_scheduler
+import copy
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -54,6 +56,7 @@ from .rag_store import (
     index_status as rag_index_status,
     rag_has_file_index,
     set_audit_callback as set_rag_audit_callback,
+    vector_batch,
 )
 from .retrieval_service import RetrievalFilters, search_documents
 from .schemas import ChatRequest, FileQuestionRequest, IndexRebuildRequest, RagQueryRequest, SummarizeRequest
@@ -61,6 +64,7 @@ from .sse import sse_event, sse_response
 from .task_store import TaskStore
 from .schemas import BackgroundControlRequest
 from .resource_control import set_background_owner, wait_background, background_status, set_background_paused
+from .resource_control import BackgroundCancelled, request_background_shutdown, reset_background_shutdown, background_stopping
 
 try:
     from markitdown import MarkItDown
@@ -70,7 +74,27 @@ except Exception as exc:
 else:
     MARKITDOWN_IMPORT_ERROR = None
 
-app = FastAPI(title="SmartNAS Agent Service")
+@asynccontextmanager
+async def lifespan(app):
+    reset_background_shutdown()
+    try:
+        yield
+    finally:
+        request_background_shutdown()
+        for event in list(task_cancel_events.values()):
+            event.set()
+        await run_in_threadpool(summary_executor.shutdown, wait=True, cancel_futures=True)
+        # Queued futures never enter their worker; persist their terminal state here.
+        for tasks, lock, persist in [(summary_tasks, summary_tasks_lock, persist_summary_task),
+                                     (index_tasks, index_tasks_lock, persist_index_task)]:
+            with lock:
+                for task in tasks.values():
+                    if task.get("status") in {"pending", "running", "cancel_requested"}:
+                        task.update(status="cancelled", message="服务关闭，任务已取消", updated_at=time.time())
+                        persist(task)
+
+
+app = FastAPI(title="SmartNAS Agent Service", lifespan=lifespan)
 
 # 添加 CORS 支持，允许所有来源跨域
 app.add_middleware(
@@ -206,8 +230,7 @@ MEDIA_EXTENSIONS = {".wav", ".mp3", ".m4a", ".mp4"}
 
 sessions: Dict[str, List[dict]] = {}
 file_qa_sessions: Dict[str, List[dict]] = {}
-class TaskCancelled(Exception):
-    pass
+TaskCancelled = BackgroundCancelled
 
 def check_task_cancel(cancel_event: Optional[threading.Event]) -> None:
     wait_background()
@@ -259,6 +282,7 @@ def split_text(value: str, max_chars: int) -> List[str]:
     return [chunk for chunk in chunks if chunk]
 
 def summarize_markdown_chunk(markdown_text: str, title: str = "") -> str:
+    wait_background()
     heading = f"文件名：{title}\n\n" if title else ""
     messages = [
         {
@@ -279,6 +303,7 @@ def summarize_markdown_chunk(markdown_text: str, title: str = "") -> str:
     return create_chat_completion(messages)
 
 def build_summary(markdown_text: str, title: str = "") -> str:
+    wait_background()
     if not markdown_text.strip():
         raise HTTPException(status_code=422, detail="文档转换后没有可摘要的文本内容")
 
@@ -309,6 +334,7 @@ def build_summary(markdown_text: str, title: str = "") -> str:
         return create_chat_completion(messages)
 
     partial_summaries = [summarize_markdown_chunk(chunk, title) for chunk in chunks]
+    wait_background()
     messages = [
         {
             "role": "system",
@@ -329,6 +355,7 @@ def build_summary(markdown_text: str, title: str = "") -> str:
     return create_chat_completion(messages)
 
 def build_tags(summary: str, title: str = "") -> List[str]:
+    wait_background()
     messages = [
         {
             "role": "system",
@@ -408,36 +435,49 @@ def update_core_tags(file_hash: str, token: str, tags: List[str]):
     if update.status_code != 200:
         raise HTTPException(status_code=update.status_code, detail=f"标签写回失败: {update.text}")
 
-def run_summary(file_hash: str, token: str, force: bool = False, cancel_event: Optional[threading.Event] = None):
+def run_summary(file_hash: str, token: str, force: bool = False, cancel_event=None,
+                resume=None, on_progress=None):
+    result = copy.deepcopy(resume or {})
+    stages = result.setdefault("stages", {})
     check_task_cancel(cancel_event)
-    filename, markdown_text, cache_hit = convert_file_to_markdown(file_hash, token, force)
-    check_task_cancel(cancel_event)
-    summary = build_summary(markdown_text, filename)
-    check_task_cancel(cancel_event)
-    tags = build_tags(summary, filename)
-    check_task_cancel(cancel_event)
-    update_core_summary(file_hash, token, summary)
-    update_core_tags(file_hash, token, tags)
-    check_task_cancel(cancel_event)
-    rag_status = {"indexed": False, "chunks": 0, "error": None}
-    try:
-        rag_status["chunks"] = index_markdown_for_rag(file_hash, filename, markdown_text, token)
-        rag_status["indexed"] = rag_status["chunks"] > 0
-        if rag_status["indexed"]:
-            rag_status["keyword"] = rebuild_keyword_index(token)
-    except Exception as exc:
-        rag_status["error"] = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
-    check_task_cancel(cancel_event)
-    return {
-        "status": "success",
-        "filename": filename,
-        "hash": file_hash,
-        "markdown_chars": len(markdown_text),
-        "cache_hit": cache_hit,
-        "summary": summary,
-        "tags": tags,
-        "rag": rag_status,
-    }
+    filename, markdown_text, cache_hit = convert_file_to_markdown(file_hash, token, force and not resume)
+    result.update(filename=filename, hash=file_hash, markdown_chars=len(markdown_text), cache_hit=cache_hit)
+    result.setdefault("rag", {"indexed": False, "chunks": 0, "error": None})
+    actions = [
+        ("summary", lambda: result.update(summary=build_summary(markdown_text, filename))),
+        ("tags", lambda: result.update(tags=build_tags(result["summary"], filename))),
+        ("summary_write", lambda: update_core_summary(file_hash, token, result["summary"])),
+        ("tags_write", lambda: update_core_tags(file_hash, token, result["tags"])),
+        ("vector", lambda: result["rag"].update(chunks=index_markdown_for_rag(file_hash, filename, markdown_text, token))),
+        ("keyword", lambda: result["rag"].update(keyword=rebuild_keyword_index(token, file_hash))),
+    ]
+    for stage, action in actions:
+        check_task_cancel(cancel_event)
+        if stages.get(stage, {}).get("status") == "success":
+            continue
+        try:
+            action()
+            if stage == "vector":
+                if not result["rag"]["chunks"]:
+                    raise HTTPException(status_code=422, detail="文件没有可索引的文本")
+                result["rag"].update(indexed=True, error=None)
+            stages[stage] = {"status": "success"}
+        except BackgroundCancelled:
+            raise
+        except Exception as exc:
+            detail = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+            stages[stage] = {"status": "failed", "error": detail}
+            if stage in {"vector", "keyword"}:
+                result["rag"]["error"] = detail
+            result.update(status="partial_success" if any(v.get("status") == "success" for v in stages.values()) else "failed",
+                          failed_stage=stage, error=detail)
+            if on_progress: on_progress(copy.deepcopy(result))
+            return result
+        if on_progress: on_progress(copy.deepcopy(result))
+    result.update(status="success", failed_stage=None, error=None)
+    result["rag"]["error"] = None
+    request_metadata_sync(token)
+    return result
 
 def init_task_store() -> None:
     tasks = task_store.initialize()
@@ -457,7 +497,7 @@ def set_summary_task(task_id: str, **updates):
             summary_tasks[task_id]["updated_at"] = time.time()
             persist_summary_task(summary_tasks[task_id])
 
-def summary_task_worker(task_id: str, file_hash: str, token: str, force: bool):
+def summary_task_worker(task_id: str, file_hash: str, token: str, force: bool, resume=None):
     cancel_event = task_cancel_events.setdefault(task_id, threading.Event())
     owner = summary_tasks.get(task_id, {}).get("owner", "unknown")
     set_background_owner(owner, cancel_event)
@@ -465,11 +505,13 @@ def summary_task_worker(task_id: str, file_hash: str, token: str, force: bool):
     set_summary_task(task_id, status="running", message="正在生成摘要和标签")
     audit_event(owner, "summary_task", "running", task_id=task_id, file_hash=file_hash, force=force)
     try:
-        result = run_summary(file_hash, token, force, cancel_event)
+        result = run_summary(file_hash, token, force, cancel_event, resume=resume,
+                             on_progress=lambda checkpoint: set_summary_task(task_id, result=checkpoint))
         check_task_cancel(cancel_event)
-        set_summary_task(task_id, status="success", message="摘要和标签已生成", result=result)
+        set_summary_task(task_id, status=result["status"], message="摘要、标签和索引已完成" if result["status"] == "success" else
+                         f"阶段 {result.get('failed_stage')} 失败，可仅重试未完成阶段", result=result, error=result.get("error"))
         audit_event(
-            owner, "summary_task", "success", task_id=task_id, file_hash=file_hash,
+            owner, "summary_task", result["status"], task_id=task_id, file_hash=file_hash,
             duration_ms=round((time.time() - started_at) * 1000), result=result,
         )
     except TaskCancelled:
@@ -492,7 +534,9 @@ def summary_task_worker(task_id: str, file_hash: str, token: str, force: bool):
         set_background_owner()
         task_cancel_events.pop(task_id, None)
 
-def enqueue_summary(file_hash: str, token: str, force: bool = False):
+def enqueue_summary(file_hash: str, token: str, force: bool = False, resume=None):
+    if background_stopping():
+        raise HTTPException(status_code=503, detail="Agent 正在关闭")
     owner = get_user_identity(token)
     task_id = uuid.uuid4().hex
     now = time.time()
@@ -519,13 +563,14 @@ def enqueue_summary(file_hash: str, token: str, force: bool = False):
             "force": force,
             "status": "pending",
             "message": "等待摘要和标签任务执行",
+            "result": copy.deepcopy(resume),
             "created_at": now,
             "updated_at": now,
         }
         persist_summary_task(summary_tasks[task_id])
         task_cancel_events[task_id] = threading.Event()
         audit_event(owner, "summary_enqueue", "queued", task=summary_tasks[task_id])
-    summary_executor.submit(summary_task_worker, task_id, file_hash, token, force)
+    summary_executor.submit(summary_task_worker, task_id, file_hash, token, force, resume)
     return summary_tasks[task_id]
 
 def find_missing_index_files(token: str) -> Dict[str, Any]:
@@ -534,6 +579,8 @@ def find_missing_index_files(token: str) -> Dict[str, Any]:
 def rebuild_index_for_file(file_hash: str, token: str, force: bool = False) -> Dict[str, Any]:
     filename, markdown_text, cache_hit = convert_file_to_markdown(file_hash, token, force)
     chunks = index_markdown_for_rag(file_hash, filename, markdown_text, token)
+    if not chunks:
+        raise HTTPException(status_code=422, detail="文件没有可索引的文本")
     mark_keyword_index_dirty(token, "file index rebuilt")
     return {
         "hash": file_hash,
@@ -544,10 +591,12 @@ def rebuild_index_for_file(file_hash: str, token: str, force: bool = False) -> D
         "indexed": chunks > 0,
     }
 
-def rebuild_indexes(token: str, force: bool = False, file_hash: Optional[str] = None, include_keyword: bool = True) -> Dict[str, Any]:
+def rebuild_indexes(token: str, force: bool = False, file_hash: Optional[str] = None, include_keyword: bool = True, retry_result=None) -> Dict[str, Any]:
     targets = []
     skipped_unsupported = []
-    if file_hash:
+    if retry_result is not None:
+        targets = list(retry_result.get("failed", []))
+    elif file_hash:
         targets.append({"hash": file_hash})
     elif not force:
         missing = find_missing_index_files(token)
@@ -566,26 +615,33 @@ def rebuild_indexes(token: str, force: bool = False, file_hash: Optional[str] = 
 
     indexed = []
     failed = []
-    for target in targets:
-        wait_background()
-        current_hash = target.get("hash", "")
-        if not current_hash:
-            continue
-        try:
-            indexed.append(rebuild_index_for_file(current_hash, token, force))
-        except Exception as exc:
-            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-            failed.append({"hash": current_hash, "name": target.get("name", ""), "error": str(detail)})
+    with vector_batch(token):
+        for target in targets:
+            wait_background()
+            current_hash = target.get("hash", "")
+            if not current_hash:
+                continue
+            try:
+                indexed.append(rebuild_index_for_file(current_hash, token, force))
+            except BackgroundCancelled:
+                raise
+            except Exception as exc:
+                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                failed.append({"hash": current_hash, "name": target.get("name", ""), "error": str(detail)})
 
-    keyword = None
-    if include_keyword:
+    keyword = retry_result.get("keyword") if retry_result else None
+    if include_keyword and (indexed or not retry_result or not keyword or keyword.get("error")):
         try:
+            wait_background()
             keyword = rebuild_keyword_index(token)
+        except BackgroundCancelled:
+            raise
         except Exception as exc:
             keyword = {"error": str(exc.detail) if isinstance(exc, HTTPException) else str(exc)}
 
+    request_metadata_sync(token)
     return {
-        "status": "success" if not failed else "partial_success",
+        "status": "success" if not failed and not (keyword and keyword.get("error")) else "partial_success",
         "target_count": len(targets),
         "indexed_count": len(indexed),
         "failed_count": len(failed),
@@ -602,14 +658,14 @@ def set_index_task(task_id: str, **updates):
             index_tasks[task_id]["updated_at"] = time.time()
             persist_index_task(index_tasks[task_id])
 
-def index_task_worker(task_id: str, token: str, owner: str, force: bool, file_hash: Optional[str], include_keyword: bool):
+def index_task_worker(task_id: str, token: str, owner: str, force: bool, file_hash: Optional[str], include_keyword: bool, retry_result=None):
     set_background_owner(owner)
-    wait_background()
     started_at = time.time()
     set_index_task(task_id, status="running", message="正在重建索引")
     audit_event(owner, "index_rebuild_task", "running", task_id=task_id, file_hash=file_hash, force=force)
     try:
-        result = rebuild_indexes(token, force=force, file_hash=file_hash, include_keyword=include_keyword)
+        wait_background()
+        result = rebuild_indexes(token, force=force, file_hash=file_hash, include_keyword=include_keyword, retry_result=retry_result)
         set_index_task(task_id, status=result["status"], message="索引重建完成", result=result)
         audit_event(
             owner,
@@ -619,6 +675,8 @@ def index_task_worker(task_id: str, token: str, owner: str, force: bool, file_ha
             duration_ms=round((time.time() - started_at) * 1000),
             result={**result, "indexed": f"{len(result.get('indexed', []))} files"},
         )
+    except BackgroundCancelled:
+        set_index_task(task_id, status="cancelled", message="索引任务已取消")
     except Exception as exc:
         detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
         set_index_task(task_id, status="failed", message=f"索引重建失败: {detail}", error=str(detail))
@@ -634,7 +692,9 @@ def index_task_worker(task_id: str, token: str, owner: str, force: bool, file_ha
     finally:
         set_background_owner()
 
-def enqueue_index_rebuild(token: str, owner: str, force: bool = False, file_hash: Optional[str] = None, include_keyword: bool = True):
+def enqueue_index_rebuild(token: str, owner: str, force: bool = False, file_hash: Optional[str] = None, include_keyword: bool = True, retry_result=None):
+    if background_stopping():
+        raise HTTPException(status_code=503, detail="Agent 正在关闭")
     task_id = uuid.uuid4().hex
     now = time.time()
     with index_tasks_lock:
@@ -656,6 +716,7 @@ def enqueue_index_rebuild(token: str, owner: str, force: bool = False, file_hash
             "hash": file_hash or "",
             "force": force,
             "include_keyword": include_keyword,
+            "result": copy.deepcopy(retry_result),
             "status": "pending",
             "message": "等待索引重建任务执行",
             "created_at": now,
@@ -663,9 +724,42 @@ def enqueue_index_rebuild(token: str, owner: str, force: bool = False, file_hash
         }
         persist_index_task(index_tasks[task_id])
         audit_event(owner, "index_rebuild_enqueue", "queued", task=index_tasks[task_id])
-    summary_executor.submit(index_task_worker, task_id, token, owner, force, file_hash, include_keyword)
+    summary_executor.submit(index_task_worker, task_id, token, owner, force, file_hash, include_keyword, retry_result)
     return index_tasks[task_id]
 
+_metadata_jobs = {}
+_metadata_jobs_lock = threading.Lock()
+
+
+def request_metadata_sync(token):
+    if background_stopping():
+        return
+    owner = get_user_identity(token)
+    with _metadata_jobs_lock:
+        job = _metadata_jobs.get(owner, {})
+        if job.get("running") or time.time() - job.get("finished", 0) < 30:
+            return
+        _metadata_jobs[owner] = {"running": True}
+    def work():
+        set_background_owner(owner)
+        error = None
+        try:
+            wait_background()
+            sync_metadata(token)
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            set_background_owner()
+            with _metadata_jobs_lock:
+                _metadata_jobs[owner] = {"running": False, "finished": time.time(), "error": error}
+    try:
+        summary_executor.submit(work)
+    except RuntimeError:
+        with _metadata_jobs_lock:
+            _metadata_jobs.pop(owner, None)
+
+
+set_sync_scheduler(request_metadata_sync)
 init_task_store()
 
 @app.get("/api/agent/background")
@@ -705,39 +799,20 @@ async def health():
         "summary_extensions": sorted(SUPPORTED_SUMMARY_EXTENSIONS),
     }
 
-@app.post("/api/agent/summarize")
-async def summarize_endpoint(request: SummarizeRequest, authorization: Optional[str] = Header(None)):
-    token = require_bearer_token(authorization)
-    owner = get_user_identity(token)
-    file_hash = request.hash.strip()
-    if not file_hash:
-        raise HTTPException(status_code=400, detail="Missing file hash")
-
-    started_at = time.time()
-    try:
-        result = run_summary(file_hash, token, request.force)
-        audit_event(owner, "summarize_sync", "success", file_hash=file_hash, force=request.force,
-                    duration_ms=round((time.time() - started_at) * 1000), result=result)
-        return result
-    except Exception as exc:
-        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-        audit_event(owner, "summarize_sync", "failed", file_hash=file_hash, force=request.force,
-                    duration_ms=round((time.time() - started_at) * 1000), error=str(detail))
-        raise
 
 @app.post("/api/agent/summarize/start")
 async def start_summarize_endpoint(request: SummarizeRequest, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
-    owner = get_user_identity(token)
+    owner = await run_in_threadpool(get_user_identity, token)
     file_hash = request.hash.strip()
     if not file_hash:
         raise HTTPException(status_code=400, detail="Missing file hash")
-    task = enqueue_summary(file_hash, token, request.force)
+    task = await run_in_threadpool(enqueue_summary, file_hash, token, request.force)
     audit_event(owner, "summarize_start", "success", file_hash=file_hash, force=request.force, task=task)
     return task
 
 @app.get("/api/agent/summarize/status/{task_id}")
-async def summarize_status_endpoint(task_id: str, authorization: Optional[str] = Header(None)):
+def summarize_status_endpoint(task_id: str, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     with summary_tasks_lock:
@@ -749,7 +824,7 @@ async def summarize_status_endpoint(task_id: str, authorization: Optional[str] =
         return task
 
 @app.get("/api/agent/summarize/tasks")
-async def summarize_tasks_endpoint(authorization: Optional[str] = Header(None)):
+def summarize_tasks_endpoint(authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     with summary_tasks_lock:
@@ -759,7 +834,7 @@ async def summarize_tasks_endpoint(authorization: Optional[str] = Header(None)):
         return result
 
 @app.post("/api/agent/summarize/cancel/{task_id}")
-async def cancel_summarize_endpoint(task_id: str, authorization: Optional[str] = Header(None)):
+def cancel_summarize_endpoint(task_id: str, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     with summary_tasks_lock:
@@ -778,7 +853,7 @@ async def cancel_summarize_endpoint(task_id: str, authorization: Optional[str] =
         return task
 
 @app.post("/api/agent/summarize/retry/{task_id}")
-async def retry_summarize_endpoint(task_id: str, authorization: Optional[str] = Header(None)):
+def retry_summarize_endpoint(task_id: str, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     with summary_tasks_lock:
@@ -786,17 +861,18 @@ async def retry_summarize_endpoint(task_id: str, authorization: Optional[str] = 
         if not task or task.get("owner") != owner:
             audit_event(owner, "summary_retry", "not_found", task_id=task_id)
             raise HTTPException(status_code=404, detail="摘要任务不存在")
-        if task.get("status") not in {"failed", "cancelled"}:
+        if task.get("status") not in {"failed", "cancelled", "partial_success"}:
             audit_event(owner, "summary_retry", "rejected", task=task)
-            raise HTTPException(status_code=409, detail="只有失败或已取消任务可以重试")
+            raise HTTPException(status_code=409, detail="只有失败、部分成功或已取消任务可以重试")
         file_hash = task["hash"]
         force = bool(task.get("force"))
-    retried = enqueue_summary(file_hash, token, force)
+        resume = copy.deepcopy(task.get("result"))
+    retried = enqueue_summary(file_hash, token, force, resume)
     audit_event(owner, "summary_retry", "success", previous_task_id=task_id, task=retried)
     return retried
 
 @app.post("/api/agent/summarize/missing")
-async def summarize_missing_endpoint(authorization: Optional[str] = Header(None)):
+def summarize_missing_endpoint(authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     tasks = []
@@ -837,7 +913,7 @@ async def summarize_missing_endpoint(authorization: Optional[str] = Header(None)
     return result
 
 @app.get("/api/agent/markdown/{file_hash}")
-async def markdown_endpoint(file_hash: str, authorization: Optional[str] = Header(None)):
+def markdown_endpoint(file_hash: str, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     started_at = time.time()
@@ -942,7 +1018,7 @@ async def metadata_query_endpoint(request: RagQueryRequest, authorization: Optio
                                    request.file_hash or request.hash)
 
 @app.get("/api/agent/index/status")
-async def index_status_endpoint(authorization: Optional[str] = Header(None)):
+def index_status_endpoint(authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     result = rag_index_status(token)
@@ -951,7 +1027,7 @@ async def index_status_endpoint(authorization: Optional[str] = Header(None)):
     return {"status": "success", **result}
 
 @app.get("/api/agent/index/missing")
-async def index_missing_endpoint(authorization: Optional[str] = Header(None)):
+def index_missing_endpoint(authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     result = find_missing_index_files(token)
@@ -959,7 +1035,7 @@ async def index_missing_endpoint(authorization: Optional[str] = Header(None)):
     return {"status": "success", **result}
 
 @app.post("/api/agent/index/rebuild/start")
-async def start_index_rebuild_endpoint(request: IndexRebuildRequest, authorization: Optional[str] = Header(None)):
+def start_index_rebuild_endpoint(request: IndexRebuildRequest, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     file_hash = (request.hash or "").strip() or None
@@ -968,7 +1044,7 @@ async def start_index_rebuild_endpoint(request: IndexRebuildRequest, authorizati
     return task
 
 @app.get("/api/agent/index/rebuild/status/{task_id}")
-async def index_rebuild_status_endpoint(task_id: str, authorization: Optional[str] = Header(None)):
+def index_rebuild_status_endpoint(task_id: str, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     with index_tasks_lock:
@@ -979,8 +1055,24 @@ async def index_rebuild_status_endpoint(task_id: str, authorization: Optional[st
         audit_event(owner, "index_rebuild_status", "success", task=task)
         return task
 
+@app.post("/api/agent/index/rebuild/retry/{task_id}")
+def retry_index_rebuild_endpoint(task_id: str, authorization: Optional[str] = Header(None)):
+    token = require_bearer_token(authorization)
+    owner = get_user_identity(token)
+    with index_tasks_lock:
+        task = index_tasks.get(task_id)
+        if not task or task.get("owner") != owner:
+            raise HTTPException(status_code=404, detail="索引任务不存在")
+        if task.get("status") not in {"failed", "partial_success", "cancelled"}:
+            raise HTTPException(status_code=409, detail="任务不需要重试")
+        previous = copy.deepcopy(task)
+    return enqueue_index_rebuild(token, owner, previous.get("force", False),
+                                 previous.get("hash") or None, previous.get("include_keyword", True),
+                                 previous.get("result"))
+
+
 @app.get("/api/agent/index/rebuild/tasks")
-async def index_rebuild_tasks_endpoint(authorization: Optional[str] = Header(None)):
+def index_rebuild_tasks_endpoint(authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     with index_tasks_lock:
@@ -1028,7 +1120,7 @@ async def chat_stream_endpoint(request: ChatRequest, authorization: Optional[str
     return sse_response(event_stream())
 
 @app.post("/api/agent/clear_history")
-async def clear_history(authorization: Optional[str] = Header(None)):
+def clear_history(authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     sessions.pop(owner, None)

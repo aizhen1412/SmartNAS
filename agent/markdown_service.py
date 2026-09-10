@@ -4,6 +4,7 @@ import io
 import mimetypes
 import re
 import tempfile
+import threading
 from pathlib import Path
 from typing import Callable, Set, Tuple
 from urllib.parse import unquote
@@ -13,6 +14,9 @@ from fastapi import HTTPException
 from PIL import ExifTags, Image
 
 from .config import CACHE_DIR, CACHE_FORMAT_VERSION, NAS_CORE_API
+from .atomic_files import atomic_write_text
+
+_conversion_locks = [threading.Lock() for _ in range(64)]
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif"}
@@ -107,6 +111,10 @@ class MarkdownService:
         return ""
 
     def convert(self, file_hash: str, token: str, force: bool = False):
+        with _conversion_locks[hash(file_hash) % len(_conversion_locks)]:
+            return self._convert(file_hash, token, force)
+
+    def _convert(self, file_hash: str, token: str, force: bool = False):
         cache_path = self.cache_path(file_hash)
         filename, suffix = self.fetch_metadata(file_hash, token)
         if cache_path.exists() and not force:
@@ -130,7 +138,7 @@ class MarkdownService:
                     markdown = self.fallback_markdown(filename, suffix, temp_path.read_bytes())
                 except Exception as exc:
                     raise HTTPException(status_code=422, detail=f"文件转换失败: {exc}") from exc
-            cache_path.write_text(markdown, encoding="utf-8")
+            atomic_write_text(cache_path, markdown)
             return filename, markdown, False
         finally:
             temp_path.unlink(missing_ok=True)

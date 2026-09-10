@@ -4,6 +4,77 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 
+test('special directory and file names are passed as data rather than inline JavaScript', () => {
+    const events = [];
+    const nodes = new Map();
+    const element = id => {
+        if (!nodes.has(id)) nodes.set(id, {innerHTML: '', style: {}, classList: {toggle() {}, add() {}, remove() {}}});
+        return nodes.get(id);
+    };
+    const ctx = vm.createContext({document: {getElementById: element,
+        addEventListener: (name, callback) => events.push(callback)},
+        window: {addEventListener() {}, innerWidth: 1000, innerHeight: 1000,
+            SmartNASState: {currentDirectory: "/O'Reilly", showingTrash: false}},
+        summaryTasksByHash: {}});
+    vm.runInContext(fs.readFileSync('web/js/files.js', 'utf8'), ctx);
+    ctx.renderBreadcrumb();
+    assert.ok(element('breadcrumb').innerHTML.includes('data-directory="/O&#39;Reilly"'));
+    assert.ok(!element('breadcrumb').innerHTML.includes("openDirectory('/O"));
+    const name = "O'Reilly');test.txt";
+    ctx.openFileMenu('a'.repeat(64), encodeURIComponent(name), false, {
+        stopPropagation() {}, currentTarget: {getBoundingClientRect: () => ({bottom: 1, left: 1})}});
+    assert.ok(element('actionMenu').innerHTML.includes('data-rename-hash='));
+    assert.ok(!element('actionMenu').innerHTML.includes('onclick="renameByHash('));
+    let received;
+    ctx.renameByHash = (hash, encoded) => { received = decodeURIComponent(encoded); };
+    for (const listener of events) listener({target: {closest: () => ({dataset: {renameHash: 'a'.repeat(64), name}})}});
+    assert.equal(received, name);
+});
+
+test('restore conflict displays a useful message and does not start a summary', async () => {
+    let toast;
+    let refreshed = false;
+    const ctx = vm.createContext({API_BASE: 'http://nas', getAuthToken: () => 'token',
+        fetch: async () => ({ok: false, status: 409}),
+        showToast: (message, error) => { toast = {message, error}; },
+        fetchFileList: () => { refreshed = true; },
+        startSummarizeByHash: () => assert.fail('conflicting restore must not start a summary')});
+    vm.runInContext(fs.readFileSync('web/js/operations.js', 'utf8'), ctx);
+    await ctx.restoreByHash('a'.repeat(64));
+    assert.equal(toast.message, '相同内容文件已存在，无法重复恢复');
+    assert.equal(toast.error, true);
+    assert.equal(refreshed, true);
+});
+
+test('preview metadata timeout covers headers and response body', async () => {
+    for (const bodyStalls of [false, true]) {
+        const ctx = vm.createContext({URLSearchParams, AbortController, setTimeout, clearTimeout,
+            localStorage: {getItem: () => 'token'},
+            fetch: async (url, {signal}) => {
+                const stalled = () => new Promise((resolve, reject) => {
+                    signal.addEventListener('abort', () => reject(new DOMException('timeout', 'AbortError')));
+                });
+                return bodyStalls ? {ok: true, json: stalled} : stalled();
+            }});
+        vm.runInContext(fs.readFileSync('web/js/preview.js', 'utf8'), ctx);
+        await assert.rejects(() => ctx.fetchPreviewInfo('a'.repeat(64), 5), /读取文件信息超时/);
+    }
+});
+
+test('preview metadata request clears its timeout on success and failure', async () => {
+    const timers = new Set();
+    const ctx = vm.createContext({URLSearchParams, AbortController,
+        setTimeout: () => { const id = {}; timers.add(id); return id; },
+        clearTimeout: id => timers.delete(id), localStorage: {getItem: () => 'token'},
+        fetch: async () => ({ok: true, json: async () => ({name: 'test.pdf'})})});
+    vm.runInContext(fs.readFileSync('web/js/preview.js', 'utf8'), ctx);
+    assert.equal((await ctx.fetchPreviewInfo('a'.repeat(64))).name, 'test.pdf');
+    assert.equal(timers.size, 0);
+    ctx.fetch = async () => ({ok: false});
+    await assert.rejects(() => ctx.fetchPreviewInfo('a'.repeat(64)), /无法读取文件信息/);
+    assert.equal(timers.size, 0);
+});
+
 function uploadContext(extra = {}) {
     const context = vm.createContext({URLSearchParams, AbortController, DOMException, Blob,
         setTimeout, clearTimeout, performance, runtimeConfig: {webCryptoLimit: 0}, ...extra});
@@ -45,6 +116,80 @@ test('cancelling hashing terminates the worker', async () => {
     controller.abort();
     await assert.rejects(hash, {name: 'AbortError'});
     assert.equal(terminated, true);
+});
+
+test('upload timeout retries with fresh signals and bounded attempts', async () => {
+    const signals = [];
+    const ctx = uploadContext({fetch: async (url, options) => {
+        signals.push(options.signal);
+        return await new Promise((resolve, reject) => options.signal.addEventListener('abort',
+            () => reject(new DOMException('timeout', 'AbortError')), {once: true}));
+    }});
+    ctx.uploadDelay = async () => {};
+    const owner = new AbortController();
+    await assert.rejects(() => ctx.uploadRequest('/chunk', {signal: owner.signal}, '分片', 5), /超时/);
+    assert.equal(signals.length, 3);
+    assert.equal(new Set(signals).size, 3);
+    assert.equal(owner.signal.aborted, false);
+    assert.ok(signals.every(s => s.aborted));
+});
+
+test('cancellation aborts an in-flight upload without retry', async () => {
+    const owner = new AbortController();
+    let attempts = 0;
+    const ctx = uploadContext({fetch: (url, options) => new Promise((resolve, reject) => {
+        attempts++;
+        options.signal.addEventListener('abort', () => reject(new DOMException('cancel', 'AbortError')));
+        owner.abort();
+    })});
+    await assert.rejects(() => ctx.uploadRequest('/chunk', {signal: owner.signal}, '分片', 100), {name: 'AbortError'});
+    assert.equal(attempts, 1);
+});
+
+test('timeout also covers reading an incomplete response body', async () => {
+    let attempts = 0;
+    const ctx = uploadContext({fetch: async (url, options) => {
+        attempts++;
+        return {ok: true, status: 200, text: () => new Promise((resolve, reject) => {
+            options.signal.addEventListener('abort', () => reject(new DOMException('timeout', 'AbortError')));
+        })};
+    }});
+    ctx.uploadDelay = async () => {};
+    await assert.rejects(() => ctx.uploadRequest('/chunk', {signal: new AbortController().signal}, '分片', 5), /超时/);
+    assert.equal(attempts, 3);
+});
+
+test('preview renews scoped cookies without changing the media URL', async () => {
+    let now = 0;
+    let calls = 0;
+    let timerId = 0;
+    const scheduled = new Map();
+    const ctx = vm.createContext({URLSearchParams, AbortController, Date: {now: () => now},
+        localStorage: {getItem: () => 'login-token'}, location: {protocol: 'https:'},
+        setTimeout: (callback, ms) => { scheduled.set(++timerId, {callback, ms}); return timerId; },
+        clearTimeout: id => scheduled.delete(id),
+        fetch: async (url, options) => {
+            calls++;
+            assert.ok(url.includes('cookie=1'));
+            assert.ok(url.includes('secure=1'));
+            assert.ok(!url.includes('login-token'));
+            assert.equal(options.credentials, 'same-origin');
+            return {ok: true, json: async () => ({expiresIn: 900, ticket: 'scoped'})};
+        }});
+    vm.runInContext(fs.readFileSync('web/js/preview.js', 'utf8'), ctx);
+    const Session = vm.runInContext('PreviewSession', ctx);
+    const session = new Session('hash', () => {}, () => {});
+    await Promise.all([session.refresh(true), session.refresh(true)]);
+    assert.equal(calls, 1);
+    assert.ok([...scheduled.values()].some(t => t.ms === 780000));
+    now = 901000; // Simulate a sleeping/background tab beyond the old expiry.
+    assert.equal(await session.refresh(), true);
+    assert.equal(calls, 2);
+    assert.equal(session.expiresAt, now + 900000);
+    session.close();
+    assert.equal(scheduled.size, 0);
+    await session.refresh(true);
+    assert.equal(calls, 2);
 });
 
 test('download uses scoped ticket URL without buffering a Blob or leaking login JWT', async () => {

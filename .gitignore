@@ -37,4 +37,5 @@ models/
 .DS_Store
 
 # --- 依赖库 ---
+node_modules/
 # third_party/

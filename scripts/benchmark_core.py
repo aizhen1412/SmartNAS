@@ -30,7 +30,7 @@ def main():
     previous = sys.argv
     sys.argv = [previous[0], str(Path(args.binary).resolve())]
     try:
-        cls.setUpClass()
+        cls.start_core()
     finally:
         sys.argv = previous
     stop = threading.Event()
@@ -108,7 +108,7 @@ def main():
     finally:
         stop.set()
         monitor.join(timeout=1)
-        cls.tearDownClass()
+        cls.stop_core()
 
 
 if __name__ == "__main__":

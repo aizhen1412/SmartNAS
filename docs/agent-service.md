@@ -8,7 +8,7 @@ SmartNAS Agent 是独立运行的 Python/FastAPI 服务，默认监听 `8081`。
 - 普通对话与 SSE 流式对话；
 - 文件转 Markdown、摘要和标签生成；
 - 单文件全文问答和文件内 RAG 问答；
-- Markdown 分块、向量生成、FAISS 检索和索引持久化；
+- Markdown 原子缓存、向量增量持久化和版本一致的 FAISS 内存快照；
 - 摘要后台任务、取消、重试、去重与状态持久化；
 - Agent 操作审计。
 
@@ -56,7 +56,7 @@ Agent 默认通过 `http://127.0.0.1:8080` 访问 Core。
 | `SMARTNAS_SUMMARY_CHUNK_CHARS` | `7000` | 长文摘要分块长度 |
 | `SMARTNAS_FILE_QA_DIRECT_CHARS` | `30000` | 全文问答与 RAG 问答切换阈值 |
 | `SMARTNAS_CACHE_DIR` | `var/cache/markdown` | Markdown 缓存目录 |
-| `SMARTNAS_VECTOR_DIR` | `var/cache/vector` | 向量数据和 FAISS 索引目录 |
+| `SMARTNAS_VECTOR_DIR` | `var/cache/vector` | 向量、关键词与元数据 SQLite 存储目录 |
 | `SMARTNAS_EMBEDDING_MODEL` | `BAAI/bge-small-zh-v1.5` | Embedding 模型 |
 | `SMARTNAS_EMBEDDING_THREADS` | `2` | 本地模型 CPU 线程数 |
 | `SMARTNAS_EMBEDDING_BATCH_SIZE` | `8` | Embedding 批大小；批间可暂停后台任务 |
@@ -79,7 +79,9 @@ Agent 默认通过 `http://127.0.0.1:8080` 访问 Core。
 | `SMARTNAS_AGENT_PORT` | `8081` | Agent 监听端口 |
 | `SMARTNAS_SUMMARY_WORKER_COUNT` | `1` | 摘要后台 worker 数 |
 
-## 4. 鉴权与用户隔离
+## 4. 单用户鉴权与旧数据兼容
+
+Core 只允许配置选定的唯一使用者登录；Agent 继续通过 Core 验证 JWT，不提供账号注册。下列按身份保存的上下文、缓存和任务结构保留用于兼容已有数据，不代表仍开放多用户服务。更改 Core 的唯一账号配置后需同时重启 Agent，避免沿用短期身份缓存。
 
 除健康检查外，接口都使用 Core 签发的 JWT：
 
@@ -123,12 +125,12 @@ data: {"type":"error","message":"错误信息"}
 
 ### 文件摘要与标签
 
-- `POST /api/agent/summarize`：同步摘要，请求体为 `{"hash":"...","force":false}`。
-- `POST /api/agent/summarize/start`：创建后台摘要任务。
+- `POST /api/agent/summarize/start`：统一创建后台摘要任务，请求体为 `{"hash":"...","force":false}`，返回任务 ID；通过状态接口取得最终结果。旧同步摘要接口已移除。
 - `GET /api/agent/summarize/status/{task_id}`：查询任务。
 - `GET /api/agent/summarize/tasks`：列出当前用户任务。
 - `POST /api/agent/summarize/cancel/{task_id}`：取消任务。
-- `POST /api/agent/summarize/retry/{task_id}`：重试失败或取消的任务。
+- `POST /api/agent/summarize/retry/{task_id}`：重试失败、部分完成或取消任务，跳过已成功阶段。
+- `POST /api/agent/index/rebuild/retry/{task_id}`：只重试失败文件和必要的关键词同步，不重新生成摘要。
 - `POST /api/agent/summarize/missing`：为缺少摘要的支持文件批量排队；页面登录后会自动调用一次。
 
 Web UI 在登录后会自动扫描并补齐缺失摘要；文件上传、恢复、重命名和移动成功后，也会静默调用 `summarize/start`。任务在后台完成 Markdown 转换、摘要、标签和向量索引，不阻塞文件操作。
@@ -170,7 +172,7 @@ Web UI 在登录后会自动扫描并补齐缺失摘要；文件上传、恢复�
 - 图片使用尺寸、EXIF、嵌入元数据和 SVG 文本生成 fallback Markdown；
 - 音视频在无法提取转录时使用媒体元数据；
 - Markdown 按文件 hash 缓存在 `var/cache/markdown`；
-- RAG 块、embedding、FAISS 索引、关键词 SQLite 索引和索引 manifest 缓存在 `var/cache/vector`；
+- RAG 块、embedding 和文件状态事务性保存在 `var/cache/vector/<namespace>/vectors.sqlite`；关键词、元数据仍使用各自 SQLite 库。FAISS 是由同一 revision 的块和向量生成的内存快照，不再独立读写磁盘 FAISS 文件；
 - 摘要成功后会同时写回 Core 摘要与标签，并更新该用户向量索引；
 - 查询前会对照 Core 当前文件列表，移除已删除文件的块并同步重命名后的文件名。
 
@@ -185,9 +187,10 @@ Web UI 在登录后会自动扫描并补齐缺失摘要；文件上传、恢复�
 - `cancel_requested`
 - `cancelled`
 - `success`
+- `partial_success`（部分阶段完成，可从失败阶段重试）
 - `failed`
 
-任务记录保存在 `var/cache/agent_tasks.db`。Agent 重启时，未完成任务会标记为失败，可通过重试接口重新排队。
+任务记录保存在 `var/cache/agent_tasks.db`。正常关闭时，服务会唤醒暂停任务、取消排队任务并持久化取消状态，等待正在执行的阶段返回后关闭线程池；不会强杀转换线程或正在进行的远程请求。异常退出后重启时，残留的未完成任务标记为失败。两种情况均可通过重试接口重新排队。
 
 审计日志采用轮转 JSONL，记录用户、操作、状态、耗时、线程及结果或错误。默认路径为 `var/log/agent_audit.jsonl`，文件权限会尝试设置为 `0600`。
 
@@ -207,11 +210,19 @@ Web UI 在登录后会自动扫描并补齐缺失摘要；文件上传、恢复�
 - 文件定位走元数据检索：文件名精确匹配、子串、FTS5/BM25、每文件一条的元数据向量。精确文件名优先保留；不会把所有摘要直接塞入模型。
 - 内容问答走块级向量与关键词混合检索；返回模型前重新检查 Core 当前文件权限和过滤条件。HyDE 文本不作为答案证据。
 - `/api/agent/metadata/query` 接受与 RAG 查询相同的请求字段，返回元数据候选，不做答案生成。`/api/agent/rag/query` 直接执行混合检索和验证回答，不做聊天式历史改写。
-- 元数据向量、文本和指纹保存在用户向量命名空间的 `metadata.sqlite` 中。Core 数据库仍是事实来源；首次元数据查询建立缓存，后续查询按指纹补齐变更、移除删除项。这里不是上传后立即后台更新，首次查询可能较慢。
+- 元数据向量、文本和指纹保存在用户向量命名空间的 `metadata.sqlite` 中。Core 数据库仍是事实来源；查询同步校对文本和删除项，缺失的文档向量交给后台生成，摘要或索引任务完成也会触发同步。后台编码不持有数据库锁，写回前校验指纹；向量未就绪时仍可进行文件名和关键词检索。
 - 精排使用配置的 DeepSeek 兼容模型，不是独立 Cross-Encoder。通常一次完整问答包含规划、精排、生成、核查四次模型调用；无候选等分支会减少调用。
 - 引文须能在提供给模型的文本中找到，核查失败返回证据不足；模型支持性核查仍是概率判断，不保证答案绝对正确。关闭 `RAG_GROUNDING` 仍保留引文编号与摘录匹配。
 - 列表查询有候选上限并返回 `truncated`；未命中不能证明文件不存在。中文关键词仍受 SQLite 分词能力限制，向量召回作为补充。
 - 本轮未加入知识图谱、Text-to-SQL、真正的父子分层索引和专用重排模型；相邻块扩展不等于完整父文档检索。
+
+完整文件名精确命中、明确的文件列表和目录列表可直接使用 Core 当前记录生成带来源的结果，不调用模型。未精确命中会继续走原查询链路，不据此断言文件不存在；列表仍有数量上限。
+
+### 存储迁移和失败恢复
+
+首次访问向量命名空间时，将旧 `chunks.json` 和 `manifest.json` 一次性导入 `vectors.sqlite`，保留原文件；旧 `index.faiss` 不再作为检索依据。分块、向量和文件状态在同一事务提交，Markdown 缓存采用原子替换。内存 FAISS 与分块共享同一版本，数据变化后的首次检索会重建该内存快照，热查询复用快照。
+
+批量索引每 8 个文件提交一次，关键词按文件指纹增量更新。摘要任务分别记录摘要、标签、回写、向量和关键词阶段；失败返回 `partial_success` 或 `failed`，重试跳过已完成阶段。索引部分失败也可重试；仅关键词失败时不会重复生成文档向量。耗时同步接口由 FastAPI 工作线程执行，避免阻塞事件循环。
 
 ## 10. 回归与检索评测
 
