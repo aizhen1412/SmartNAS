@@ -78,12 +78,14 @@ class AgentModuleTests(unittest.TestCase):
         )
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0]["source"], "keyword+vector")
-        self.assertGreater(merged[0]["score"], 0.5)
+        self.assertAlmostEqual(merged[0]["score"], 2 / 61)
 
     def test_search_documents_passes_file_filter(self):
         with patch("agent.retrieval_service.search_rag_chunks") as vector_search, patch(
             "agent.retrieval_service.search_keyword_chunks"
-        ) as keyword_search:
+        ) as keyword_search, patch("agent.retrieval_service.fetch_all_user_files", return_value=[
+            {"hash": "a", "name": "a.txt", "directory": "/docs"}
+        ]), patch("agent.rag_pipeline.RAG_RERANK", False), patch("agent.rag_pipeline.load_vector_chunks", return_value=[]):
             vector_search.return_value = {
                 "available": True,
                 "results": [{"hash": "a", "filename": "a.txt", "chunk_index": 0, "score": 0.4}],
@@ -91,8 +93,8 @@ class AgentModuleTests(unittest.TestCase):
             }
             keyword_search.return_value = {"available": True, "results": [], "reason": None}
             result = search_documents("query", "Bearer token", 3, filters=RetrievalFilters(file_hash="a", directory="/docs"))
-        vector_search.assert_called_once_with("query", "Bearer token", 3, file_hash="a", directory="/docs")
-        keyword_search.assert_called_once_with("query", "Bearer token", 6, file_hash="a", directory="/docs")
+        vector_search.assert_called_once_with("query", "Bearer token", config.RAG_CANDIDATES, file_hash="a", directory="/docs")
+        keyword_search.assert_called_once_with("query", "Bearer token", config.RAG_CANDIDATES, file_hash="a", directory="/docs")
         self.assertEqual(result["results"][0]["hash"], "a")
 
     def test_index_manifest_status_counts(self):

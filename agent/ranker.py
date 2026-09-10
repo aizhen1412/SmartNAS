@@ -4,16 +4,19 @@ from typing import Any, Dict, List, Optional
 def merge_retrieval_results(*result_sets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     merged: Dict[tuple, Dict[str, Any]] = {}
     for results in result_sets:
-        for item in results:
+        seen = set()
+        for rank, item in enumerate(results, 1):
             key = (item.get("hash"), item.get("chunk_index"))
-            if key in merged:
-                current = merged[key]
-                current["score"] = round(max(float(current.get("score") or 0), float(item.get("score") or 0)) + 0.08, 4)
-                sources = set(str(current.get("source") or "").split("+"))
-                sources.update(str(item.get("source") or "").split("+"))
-                current["source"] = "+".join(sorted(source for source in sources if source))
+            if key in seen:
                 continue
-            merged[key] = dict(item)
+            seen.add(key)
+            if key not in merged:
+                merged[key] = {**item, "score": 0.0}
+            current = merged[key]
+            current["score"] += 1.0 / (60 + rank)
+            sources = set(str(current.get("source") or "").split("+"))
+            sources.update(str(item.get("source") or "").split("+"))
+            current["source"] = "+".join(sorted(source for source in sources if source))
     return list(merged.values())
 
 

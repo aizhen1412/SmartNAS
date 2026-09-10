@@ -373,7 +373,7 @@ def search_rag_chunks(
 
     limit = max(1, min(top_k, len(chunks)))
     persisted_index = vector_index_path(token)
-    if faiss is not None and not file_hash and persisted_index.exists():
+    if faiss is not None and not file_hash and not directory and persisted_index.exists():
         index = faiss.read_index(str(persisted_index))
         if index.ntotal != len(chunks):
             index = faiss.IndexFlatIP(embeddings.shape[1])

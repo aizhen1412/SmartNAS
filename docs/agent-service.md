@@ -62,6 +62,12 @@ Agent 默认通过 `http://127.0.0.1:8080` 访问 Core。
 | `SMARTNAS_RAG_CHUNK_OVERLAP` | `120` | RAG 分块重叠长度 |
 | `SMARTNAS_RAG_TOP_K` | `6` | 默认召回数量 |
 | `SMARTNAS_RAG_MIN_SCORE` | `0.28` | 最低相似度 |
+| `SMARTNAS_RAG_CANDIDATES` | `24` | 每路候选召回及融合后的候选上限 |
+| `SMARTNAS_RAG_CONTEXT_CHARS` | `12000` | 多文件检索证据文本总字符预算 |
+| `SMARTNAS_RAG_MULTI_QUERY` | `false` | 额外生成至多两个查询表达 |
+| `SMARTNAS_RAG_HYDE` | `false` | 内容查询生成假设段落，仅用于向量召回 |
+| `SMARTNAS_RAG_RERANK` | `true` | 使用现有大模型精排，失败退回 RRF 排序 |
+| `SMARTNAS_RAG_GROUNDING` | `true` | 对答案增加一次模型证据支持核查 |
 | `SMARTNAS_TASK_DB` | `var/cache/agent_tasks.db` | 摘要任务数据库 |
 | `SMARTNAS_AUDIT_LOG` | `var/log/agent_audit.jsonl` | 审计日志路径 |
 | `SMARTNAS_AUDIT_LOG_MAX_BYTES` | `20971520` | 单个审计日志最大字节数 |
@@ -111,7 +117,7 @@ data: {"type":"done"}
 data: {"type":"error","message":"错误信息"}
 ```
 
-上游 SSE 使用小块读取，并关闭代理转换和缓冲。模型输出中的 Markdown 星号会在 Agent 输出层统一移除。
+接口先发送 `status` 事件（`message` 为检索状态），完成答案生成与证据核查后发送一个 `delta`，最后发送带 `mode`、`sources`、`grounding` 的 `done`。为避免把未验证的答案先显示给用户，目前不是逐 token 输出，首段答案等待时间会增加。
 
 ### 文件摘要与标签
 
@@ -189,3 +195,32 @@ Web UI 在登录后会自动扫描并补齐缺失摘要；文件上传、恢复�
 - Python 依赖：`scripts/requirements-agent.txt`
 - Web 调用与流式渲染：`web/index.html`
 - Core/Agent 边界：`docs/architecture.md`
+
+## 9. 查询链路与边界
+
+聊天接口使用统一链路：历史指代消解和路由 → 查询改写（保留原问题）→ 多路召回 → 按文件/块标识去重与 RRF 融合 → 大模型精排 → 同文件相邻块扩展 → 抽取式字符预算压缩 → 答案生成 → 引文原文匹配与模型支持性核查。
+
+- 文件定位走元数据检索：文件名精确匹配、子串、FTS5/BM25、每文件一条的元数据向量。精确文件名优先保留；不会把所有摘要直接塞入模型。
+- 内容问答走块级向量与关键词混合检索；返回模型前重新检查 Core 当前文件权限和过滤条件。HyDE 文本不作为答案证据。
+- `/api/agent/metadata/query` 接受与 RAG 查询相同的请求字段，返回元数据候选，不做答案生成。`/api/agent/rag/query` 直接执行混合检索和验证回答，不做聊天式历史改写。
+- 元数据向量、文本和指纹保存在用户向量命名空间的 `metadata.sqlite` 中。Core 数据库仍是事实来源；首次元数据查询建立缓存，后续查询按指纹补齐变更、移除删除项。这里不是上传后立即后台更新，首次查询可能较慢。
+- 精排使用配置的 DeepSeek 兼容模型，不是独立 Cross-Encoder。通常一次完整问答包含规划、精排、生成、核查四次模型调用；无候选等分支会减少调用。
+- 引文须能在提供给模型的文本中找到，核查失败返回证据不足；模型支持性核查仍是概率判断，不保证答案绝对正确。关闭 `RAG_GROUNDING` 仍保留引文编号与摘录匹配。
+- 列表查询有候选上限并返回 `truncated`；未命中不能证明文件不存在。中文关键词仍受 SQLite 分词能力限制，向量召回作为补充。
+- 本轮未加入知识图谱、Text-to-SQL、真正的父子分层索引和专用重排模型；相邻块扩展不等于完整父文档检索。
+
+## 10. 回归与检索评测
+
+离线回归（临时目录和模拟模型，不消耗在线模型调用）：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_agent*.py'
+```
+
+使用真实文件标注 JSONL，每行包含 `query` 和非空 `relevant_hashes`，设置当前用户 `SMARTNAS_EVAL_TOKEN` 后执行：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/evaluate_retrieval.py /path/to/labeled.jsonl --mode hybrid --k 5
+```
+
+支持 `vector`、`keyword`、`hybrid`、`metadata` 模式，输出文件级 Recall、MRR、nDCG 及平均/P95 耗时。块级模式先取 K 个块再按文件去重，因此实际文件数可能少于 K；`hybrid` 包含精排与扩展，其他模式是直接召回，不能把耗时差异只归因于检索算法。耗时包含本次触发的缓存构建，应分开测冷启动和热缓存。该脚本不测生成答案正确性，也不包含聊天规划；真实收益需要同一标注集的对照实验。

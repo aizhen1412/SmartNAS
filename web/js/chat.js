@@ -86,7 +86,9 @@
                     const line = event.split('\n').find(item => item.startsWith('data:'));
                     if (!line) continue;
                     const data = JSON.parse(line.slice(5).trim());
-                    if (data.type === 'delta') {
+                    if (data.type === 'status' && !answer) {
+                        aiTextSpan.textContent = data.message;
+                    } else if (data.type === 'delta') {
                         answer += cleanModelText(data.content);
                         aiTextSpan.textContent = answer;
                         history.scrollTop = history.scrollHeight;

@@ -50,4 +50,4 @@ def fetch_all_user_files(token: str) -> List[Dict[str, Any]]:
     if response.status_code != 200:
         raise HTTPException(status_code=response.status_code, detail="核心服务无法返回完整文件清单")
     payload = response.json()
-    return payload.get("files", payload if isinstance(payload, list) else [])
+    return payload if isinstance(payload, list) else payload.get("files", [])

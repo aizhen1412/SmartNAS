@@ -1,6 +1,11 @@
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
+from .chat_service import answer_question
+from .rag_pipeline import grounded_answer
+from .query_planner import plan_query
+from .metadata_store import search_metadata
 import json
 import logging
 import os
@@ -40,10 +45,7 @@ from .core_client import fetch_all_user_files, get_user_identity
 from .index_service import compute_missing_index_files
 from .keyword_store import keyword_index_status, mark_keyword_index_dirty, rebuild_keyword_index
 from .llm_client import (
-    clean_model_text,
     create_chat_completion,
-    create_chat_message,
-    stream_chat_completion,
 )
 from .markdown_service import MarkdownService
 from .rag_store import (
@@ -136,7 +138,7 @@ async def audit_http_request(request, call_next):
     user = "anonymous"
     if authorization.startswith("Bearer "):
         try:
-            user = get_user_identity(authorization)
+            user = await run_in_threadpool(get_user_identity, authorization)
         except Exception:
             user = "invalid-token"
     try:
@@ -202,96 +204,6 @@ MEDIA_EXTENSIONS = {".wav", ".mp3", ".m4a", ".mp4"}
 
 sessions: Dict[str, List[dict]] = {}
 file_qa_sessions: Dict[str, List[dict]] = {}
-system_prompt = """你是 SmartNAS 的智能管家。优先根据已索引文件内容回答问题。
-当用户需要按文件名、摘要或标签查找文件，而现有上下文不足时，调用 search_files 工具。
-不要编造文件内容；工具和检索结果没有依据时要明确说明。"""
-
-SEARCH_FILE_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "search_files",
-            "description": "根据文件名、摘要或标签搜索当前用户的 SmartNAS 文件",
-            "parameters": {
-                "type": "object",
-                "properties": {"keyword": {"type": "string", "description": "搜索关键词"}},
-                "required": ["keyword"],
-            },
-        },
-    }
-]
-
-QUERY_ROUTING_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "choose_query_route",
-            "description": "选择回答当前 SmartNAS 问题所需的检索方式",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "route": {
-                        "type": "string",
-                        "enum": ["catalog", "rag"],
-                        "description": "catalog 用于文件是否存在、文件列表、目录和文件名；rag 用于文件内容、主题、事实和总结",
-                    },
-                },
-                "required": ["route"],
-            },
-        },
-    }
-]
-
-def choose_query_route(prompt: str) -> str:
-    decision = create_chat_message(
-        [
-            {
-                "role": "system",
-                "content": (
-                    "你是 SmartNAS 查询路由器，必须调用 choose_query_route。"
-                    "查询文件是否存在、文件名、目录、列表或‘索引了什么文件’时选 catalog；"
-                    "查询文件内容、主题、事实、比较、总结时选 rag。"
-                ),
-            },
-            {"role": "user", "content": prompt},
-        ],
-        QUERY_ROUTING_TOOLS,
-    )
-    for call in decision.get("tool_calls") or []:
-        function = call.get("function") or {}
-        if function.get("name") != "choose_query_route":
-            continue
-        try:
-            route = json.loads(function.get("arguments") or "{}").get("route")
-        except ValueError:
-            route = None
-        if route in {"catalog", "rag"}:
-            return route
-    return "rag"
-
-def build_file_catalog_messages(question: str, token: str) -> List[dict]:
-    files = fetch_all_user_files(token)
-    catalog = [
-        {
-            "name": item.get("name") or "",
-            "directory": item.get("directory") or "/",
-        }
-        for item in files
-        if item.get("name")
-    ]
-    return [
-        {
-            "role": "system",
-            "content": (
-                "你是 SmartNAS 的文件目录助手。下面的目录是当前用户全部可访问文件的唯一事实来源。"
-                "只根据目录回答文件是否存在、有哪些文件或位于什么路径；不要把文件内容检索结果当作目录。"
-                "可以识别常见的中英文书名翻译，例如《理想国》对应 The Republic。"
-                f"\n\n文件总数：{len(catalog)}\n文件目录：\n{json.dumps(catalog, ensure_ascii=False)}"
-            ),
-        },
-        {"role": "user", "content": question},
-    ]
-
 class TaskCancelled(Exception):
     pass
 
@@ -342,87 +254,6 @@ def split_text(value: str, max_chars: int) -> List[str]:
         chunks.append("\n".join(current).strip())
 
     return [chunk for chunk in chunks if chunk]
-
-def answer_with_rag(question: str, results: List[Dict[str, Any]], history: Optional[List[dict]] = None) -> str:
-    return create_chat_completion(build_rag_messages(question, results, history))
-
-def build_rag_messages(question: str, results: List[Dict[str, Any]], history: Optional[List[dict]] = None) -> List[dict]:
-    context = "\n\n".join(
-        (
-            f"[来源 {i + 1}] 文件: {item.get('filename')} "
-            f"片段: {item.get('chunk_index')} 相似度: {item.get('score')}\n"
-            f"{item.get('text')}"
-        )
-        for i, item in enumerate(results)
-    )
-    return [
-        {
-            "role": "system",
-            "content": (
-                "你是 SmartNAS 的 RAG 文件问答助手。只能根据提供的来源片段回答。"
-                "如果片段无法支持答案，请明确说没有在已索引文件中找到依据。"
-                "回答末尾用“来源：文件名”列出相关文件。"
-            ),
-        },
-        *(history or [])[-6:],
-        {
-            "role": "user",
-            "content": f"用户问题：{question}\n\n检索到的来源片段：\n{context}",
-        },
-    ]
-
-def execute_search_files_tool(token: str, keyword: str) -> str:
-    try:
-        owner = get_user_identity(token)
-    except Exception:
-        owner = "unknown"
-    try:
-        response = requests.get(
-            f"{NAS_CORE_API}/api/v1/files/search",
-            params={"keyword": keyword},
-            headers={"Authorization": token},
-            timeout=10,
-        )
-    except requests.RequestException as exc:
-        result = json.dumps({"error": f"无法连接核心服务: {exc}"}, ensure_ascii=False)
-        audit_event(owner, "tool_search_files", "failed", keyword=keyword, result=result)
-        return result
-    if response.status_code != 200:
-        result = json.dumps({"error": f"核心 API 返回 {response.status_code}"}, ensure_ascii=False)
-        audit_event(owner, "tool_search_files", "failed", keyword=keyword, result=result)
-        return result
-    result = json.dumps({"keyword": keyword, "files": response.json()}, ensure_ascii=False)
-    audit_event(owner, "tool_search_files", "success", keyword=keyword, result=result)
-    return result
-
-def append_tool_results(history: List[dict], assistant_message: Dict[str, Any], token: str) -> bool:
-    tool_calls = assistant_message.get("tool_calls") or []
-    if not tool_calls:
-        return False
-    history.append(assistant_message)
-    for call in tool_calls:
-        function = call.get("function") or {}
-        name = function.get("name")
-        try:
-            arguments = json.loads(function.get("arguments") or "{}")
-        except ValueError:
-            arguments = {}
-        if name == "search_files":
-            content = execute_search_files_tool(token, str(arguments.get("keyword") or "").strip())
-        else:
-            content = json.dumps({"error": f"未知工具: {name}"}, ensure_ascii=False)
-        history.append({"role": "tool", "tool_call_id": call.get("id"), "name": name, "content": content})
-    return True
-
-def compact_chat_history(history: List[dict]) -> List[dict]:
-    if not history:
-        return [{"role": "system", "content": system_prompt}]
-    system = history[0] if history[0].get("role") == "system" else {"role": "system", "content": system_prompt}
-    conversational = [
-        message for message in history[1:]
-        if message.get("role") in {"user", "assistant"} and message.get("content")
-    ]
-    return [system] + conversational[-6:]
 
 def summarize_markdown_chunk(markdown_text: str, title: str = "") -> str:
     heading = f"文件名：{title}\n\n" if title else ""
@@ -1000,141 +831,55 @@ async def markdown_endpoint(file_hash: str, authorization: Optional[str] = Heade
                 result={**result, "markdown": audit_content(markdown_text)})
     return result
 
-def prepare_file_qa_context(owner: str, token: str, file_hash: str, question: str) -> Dict[str, Any]:
-    session_key = f"{owner}:{file_hash}"
-    history = file_qa_sessions.setdefault(session_key, [])
-    filename, markdown_text, _ = convert_file_to_markdown(file_hash, token, False)
-    mode = "full"
-    fallback_answer = ""
-    sources: List[Dict[str, Any]] = []
-
-    if len(markdown_text) > FILE_QA_DIRECT_CHARS:
-        mode = "rag"
+def run_file_qa(owner: str, token: str, file_hash: str, question: str):
+    key = f"{owner}:{file_hash}"
+    history = file_qa_sessions.get(key, [])[-6:]
+    filename, markdown, _ = convert_file_to_markdown(file_hash, token, False)
+    if len(markdown) > FILE_QA_DIRECT_CHARS:
         if not rag_has_file_index(token, file_hash):
-            chunks = index_markdown_for_rag(file_hash, filename, markdown_text, token)
-            if chunks > 0:
-                mark_keyword_index_dirty(token, "file qa indexed missing chunks")
-        previous_question = next(
-            (item.get("content", "") for item in reversed(history) if item.get("role") == "user"),
-            "",
-        )
-        retrieval_query = f"{previous_question}\n{question}".strip()
-        search = search_documents(
-            retrieval_query,
-            token,
-            max(RAG_TOP_K, 8),
-            filters=RetrievalFilters(file_hash=file_hash),
-        )
-        if search.get("results"):
-            messages = build_rag_messages(question, search["results"], history)
-            sources = [
-                {"chunk_index": item.get("chunk_index"), "score": item.get("score")}
-                for item in search["results"]
-            ]
-        else:
-            messages = None
-            fallback_answer = "没有在该文件的相关片段中找到足够依据。"
+            index_markdown_for_rag(file_hash, filename, markdown, token)
+            mark_keyword_index_dirty(token, "file qa indexed missing chunks")
+        result = answer_question(question, token, history, file_hash=file_hash)
+        answer, sources, grounding = result["response"], result["sources"], result["grounding"]
+        mode = "rag"
     else:
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "你是 SmartNAS 的文件问答助手。只能根据提供的文件内容回答；"
-                    "如果内容里没有答案，请明确说未在文件中找到。"
-                    f"\n\n文件名：{filename}\n\n文件内容：\n{markdown_text}"
-                ),
-            },
-            *history[-6:],
-            {"role": "user", "content": question},
-        ]
-
-    return {
-        "session_key": session_key,
-        "history": history,
-        "filename": filename,
-        "mode": mode,
-        "messages": messages,
-        "fallback_answer": fallback_answer,
-        "sources": sources,
-    }
-
-def record_file_qa_answer(context: Dict[str, Any], question: str, answer: str) -> None:
-    history = context["history"]
-    history.extend([
-        {"role": "user", "content": question},
-        {"role": "assistant", "content": answer},
-    ])
-    file_qa_sessions[context["session_key"]] = history[-6:]
+        plan = plan_query(question, history, route="rag")
+        result = grounded_answer(plan["query"], [{"hash": file_hash, "filename": filename,
+                                                  "chunk_index": 0, "text": markdown}])
+        answer, sources, grounding = result["answer"], result["sources"], result["grounding"]
+        mode = "full"
+    file_qa_sessions[key] = [*history, {"role": "user", "content": question},
+                            {"role": "assistant", "content": answer}][-6:]
+    audit_event(owner, "file_qa", "success", file_hash=file_hash, mode=mode, grounding=grounding)
+    return {"status": "success", "filename": filename, "hash": file_hash, "mode": mode,
+            "answer": answer, "sources": sources, "grounding": grounding}
 
 @app.post("/api/agent/file_qa")
 async def file_qa_endpoint(request: FileQuestionRequest, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
-    owner = get_user_identity(token)
-    started_at = time.time()
-    file_hash = request.hash.strip()
-    question = request.question.strip()
-    if not file_hash or not question:
+    owner = await run_in_threadpool(get_user_identity, token)
+    if not request.hash.strip() or not request.question.strip():
         raise HTTPException(status_code=400, detail="Missing hash or question")
-
-    context = prepare_file_qa_context(owner, token, file_hash, question)
-    answer = context["fallback_answer"] or create_chat_completion(context["messages"])
-    record_file_qa_answer(context, question, answer)
-    result = {
-        "status": "success",
-        "filename": context["filename"],
-        "hash": file_hash,
-        "mode": context["mode"],
-        "answer": answer,
-        "sources": context["sources"],
-    }
-    audit_event(owner, "file_qa", "success", file_hash=file_hash, question=question,
-                duration_ms=round((time.time() - started_at) * 1000), result=result)
-    return result
+    return await run_in_threadpool(run_file_qa, owner, token, request.hash.strip(), request.question.strip())
 
 @app.post("/api/agent/file_qa/stream")
 async def file_qa_stream_endpoint(request: FileQuestionRequest, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
-    owner = get_user_identity(token)
-    started_at = time.time()
-    file_hash = request.hash.strip()
-    question = request.question.strip()
-    if not file_hash or not question:
+    owner = await run_in_threadpool(get_user_identity, token)
+    if not request.hash.strip() or not request.question.strip():
         raise HTTPException(status_code=400, detail="Missing hash or question")
-
-    context = prepare_file_qa_context(owner, token, file_hash, question)
-
     def event_stream():
-        answer_parts: List[str] = []
-        audit_event(owner, "file_qa_stream", "started", file_hash=file_hash,
-                    question=question, mode=context["mode"])
+        yield sse_event("status", message="正在检索并核对来源")
         try:
-            if context["fallback_answer"]:
-                answer_parts.append(context["fallback_answer"])
-                yield sse_event("delta", content=context["fallback_answer"])
-            elif context["messages"] is not None:
-                for content in stream_chat_completion(context["messages"]):
-                    answer_parts.append(content)
-                    yield sse_event("delta", content=content)
-
-            answer = "".join(answer_parts)
-            record_file_qa_answer(context, question, answer)
-            audit_event(owner, "file_qa_stream", "success", file_hash=file_hash, question=question,
-                        mode=context["mode"], duration_ms=round((time.time() - started_at) * 1000), answer=answer)
-            yield sse_event("done", mode=context["mode"])
-        except GeneratorExit:
-            audit_event(owner, "file_qa_stream", "cancelled", file_hash=file_hash, question=question,
-                        mode=context["mode"], partial_answer="".join(answer_parts))
-            raise
+            result = run_file_qa(owner, token, request.hash.strip(), request.question.strip())
+            yield sse_event("delta", content=result["answer"])
+            yield sse_event("done", mode=result["mode"], sources=result["sources"], grounding=result["grounding"])
         except Exception as exc:
-            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-            audit_event(owner, "file_qa_stream", "failed", file_hash=file_hash, question=question,
-                        mode=context["mode"], partial_answer="".join(answer_parts), error=str(detail))
-            yield sse_event("error", message=str(detail))
-
+            yield sse_event("error", message=str(exc.detail) if isinstance(exc, HTTPException) else str(exc))
     return sse_response(event_stream())
 
 @app.post("/api/agent/rag/query")
-async def rag_query_endpoint(request: RagQueryRequest, authorization: Optional[str] = Header(None)):
+def rag_query_endpoint(request: RagQueryRequest, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
     started_at = time.time()
@@ -1157,12 +902,21 @@ async def rag_query_endpoint(request: RagQueryRequest, authorization: Optional[s
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"RAG 检索失败: {exc}")
 
-    answer = ""
-    if search.get("results"):
-        answer = answer_with_rag(query, search["results"])
-    result = {"status": "success", "query": query, "answer": answer, **search}
+    checked = grounded_answer(query, search.get("results", []))
+    result = {"status": "success", "query": query, "answer": checked["answer"],
+              "grounding": checked["grounding"], "sources": checked["sources"], **search}
     audit_event(owner, "rag_query", "success", duration_ms=round((time.time() - started_at) * 1000), result=result)
     return result
+
+@app.post("/api/agent/metadata/query")
+async def metadata_query_endpoint(request: RagQueryRequest, authorization: Optional[str] = Header(None)):
+    token = require_bearer_token(authorization)
+    await run_in_threadpool(get_user_identity, token)
+    if not request.query.strip():
+        raise HTTPException(status_code=400, detail="Missing query")
+    return await run_in_threadpool(search_metadata, [request.query.strip()], token,
+                                   max(1, min(request.top_k, 50)), request.directory,
+                                   request.file_hash or request.hash)
 
 @app.get("/api/agent/index/status")
 async def index_status_endpoint(authorization: Optional[str] = Header(None)):
@@ -1212,156 +966,42 @@ async def index_rebuild_tasks_endpoint(authorization: Optional[str] = Header(Non
         audit_event(owner, "index_rebuild_tasks_list", "success", result=result)
         return result
 
+def run_chat_pipeline(owner: str, token: str, prompt: str):
+    history = sessions.get(owner, [])[-6:]
+    result = answer_question(prompt, token, history)
+    sessions[owner] = [*history, {"role": "user", "content": prompt},
+                       {"role": "assistant", "content": result["response"]}][-6:]
+    audit_event(owner, "chat_pipeline", "success", mode=result["mode"],
+                grounding=result["grounding"], pipeline=result["pipeline"])
+    return result
+
 @app.post("/api/agent/chat")
 async def chat_endpoint(request: ChatRequest, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
-    owner = get_user_identity(token)
+    owner = await run_in_threadpool(get_user_identity, token)
     prompt = request.prompt.strip()
-    started_at = time.time()
     if not prompt:
         raise HTTPException(status_code=400, detail="Missing prompt")
-
-    history = sessions.setdefault(owner, [])
-
-    if not history:
-        history.append({"role": "system", "content": system_prompt})
-
-    if len(history) > 10:
-        sessions[owner] = compact_chat_history(history)
-        history = sessions[owner]
-
-    history.append({"role": "user", "content": prompt})
-
-    try:
-        if choose_query_route(prompt) == "catalog":
-            answer = create_chat_completion(build_file_catalog_messages(prompt, token))
-            history.append({"role": "assistant", "content": answer})
-            result = {"status": "success", "mode": "catalog", "response": answer}
-            audit_event(owner, "chat", "success", prompt=prompt,
-                        duration_ms=round((time.time() - started_at) * 1000), result=result)
-            return result
-
-        try:
-            rag_search = search_documents(prompt, token, RAG_TOP_K)
-        except Exception as exc:
-            print(f"[RAG] Unavailable, fallback to summary search: {exc}")
-            rag_search = {"available": False, "results": [], "reason": str(exc)}
-
-        if rag_search.get("results"):
-            answer = answer_with_rag(prompt, rag_search["results"])
-            history.append({"role": "assistant", "content": answer})
-            result = {
-                "status": "success",
-                "mode": "rag",
-                "response": answer,
-                "sources": [
-                    {
-                        "filename": item.get("filename"),
-                        "hash": item.get("hash"),
-                        "chunk_index": item.get("chunk_index"),
-                        "score": item.get("score"),
-                    }
-                    for item in rag_search["results"]
-                ],
-            }
-            audit_event(owner, "chat", "success", prompt=prompt,
-                        duration_ms=round((time.time() - started_at) * 1000), result=result)
-            return result
-
-        assistant_message = create_chat_message(history, SEARCH_FILE_TOOLS)
-        if append_tool_results(history, assistant_message, token):
-            final_text = create_chat_completion(history)
-            history.append({"role": "assistant", "content": final_text})
-            result = {"status": "success", "mode": "tool", "response": final_text}
-            audit_event(owner, "chat", "success", prompt=prompt,
-                        duration_ms=round((time.time() - started_at) * 1000), result=result)
-            return result
-
-        text = (assistant_message.get("content") or "").strip()
-        history.append({"role": "assistant", "content": text})
-        result = {"status": "success", "mode": "chat", "response": text}
-        audit_event(owner, "chat", "success", prompt=prompt,
-                    duration_ms=round((time.time() - started_at) * 1000), result=result)
-        return result
-    except HTTPException as exc:
-        audit_event(owner, "chat", "failed", prompt=prompt,
-                    duration_ms=round((time.time() - started_at) * 1000), error=str(exc.detail))
-        raise
-    except Exception as e:
-        result = {"status": "error", "message": f"Agent 执行异常: {str(e)}"}
-        audit_event(owner, "chat", "failed", prompt=prompt,
-                    duration_ms=round((time.time() - started_at) * 1000), result=result)
-        return result
+    return await run_in_threadpool(run_chat_pipeline, owner, token, prompt)
 
 @app.post("/api/agent/chat/stream")
 async def chat_stream_endpoint(request: ChatRequest, authorization: Optional[str] = Header(None)):
     token = require_bearer_token(authorization)
-    owner = get_user_identity(token)
+    owner = await run_in_threadpool(get_user_identity, token)
     prompt = request.prompt.strip()
-    started_at = time.time()
     if not prompt:
         raise HTTPException(status_code=400, detail="Missing prompt")
 
-    history = sessions.setdefault(owner, [])
-    if not history:
-        history.append({"role": "system", "content": system_prompt})
-    if len(history) > 10:
-        sessions[owner] = compact_chat_history(history)
-        history = sessions[owner]
-    history.append({"role": "user", "content": prompt})
-
-    catalog_messages = None
-    try:
-        route = choose_query_route(prompt)
-    except Exception:
-        route = "rag"
-    if route == "catalog":
-        catalog_messages = build_file_catalog_messages(prompt, token)
-        rag_search = {"results": []}
-    else:
-        try:
-            rag_search = search_documents(prompt, token, RAG_TOP_K)
-        except Exception:
-            rag_search = {"results": []}
-
     def event_stream():
-        answer_parts = []
-        mode = "catalog" if catalog_messages else ("rag" if rag_search.get("results") else "chat")
-        audit_event(owner, "chat_stream", "started", prompt=prompt, mode=mode)
+        yield sse_event("status", message="正在检索并核对来源")
         try:
-            if catalog_messages:
-                final_messages = catalog_messages
-            elif rag_search.get("results"):
-                final_messages = build_rag_messages(prompt, rag_search["results"])
-            else:
-                # 检索索引为空或暂不可用时，仍先让模型决定是否查询 Core 的
-                # 文件名、摘要和标签；否则模型看不到用户的文件清单，容易误报
-                # “找不到文件”。
-                assistant_message = create_chat_message(history, SEARCH_FILE_TOOLS)
-                if append_tool_results(history, assistant_message, token):
-                    mode = "tool"
-                final_messages = history
-
-            if final_messages is not None:
-                for content in stream_chat_completion(final_messages):
-                    answer_parts.append(content)
-                    yield sse_event("delta", content=content)
-            answer = "".join(answer_parts)
-            history.append({"role": "assistant", "content": answer})
-            audit_event(owner, "chat_stream", "success", prompt=prompt, mode=mode,
-                        duration_ms=round((time.time() - started_at) * 1000), answer=answer)
-            yield sse_event("done")
-        except GeneratorExit:
-            audit_event(owner, "chat_stream", "cancelled", prompt=prompt, mode=mode,
-                        duration_ms=round((time.time() - started_at) * 1000), partial_answer="".join(answer_parts))
-            raise
+            result = run_chat_pipeline(owner, token, prompt)
+            # Verification must finish before any answer text leaves the server.
+            yield sse_event("delta", content=result["response"])
+            yield sse_event("done", mode=result["mode"], sources=result["sources"],
+                            grounding=result["grounding"])
         except Exception as exc:
-            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-            audit_event(owner, "chat_stream", "failed", prompt=prompt, mode=mode,
-                        duration_ms=round((time.time() - started_at) * 1000),
-                        partial_answer="".join(answer_parts), error=str(detail))
-            yield sse_event("error", message=str(detail))
-
+            yield sse_event("error", message=str(exc.detail) if isinstance(exc, HTTPException) else str(exc))
     return sse_response(event_stream())
 
 @app.post("/api/agent/clear_history")

@@ -51,6 +51,12 @@ RAG_CHUNK_CHARS = _value("rag_chunk_chars", "SMARTNAS_RAG_CHUNK_CHARS", 900, int
 RAG_CHUNK_OVERLAP = _value("rag_chunk_overlap", "SMARTNAS_RAG_CHUNK_OVERLAP", 120, int)
 RAG_TOP_K = _value("rag_top_k", "SMARTNAS_RAG_TOP_K", 6, int)
 RAG_MIN_SCORE = _value("rag_min_score", "SMARTNAS_RAG_MIN_SCORE", 0.28, float)
+RAG_CANDIDATES = max(6, _value("rag_candidates", "SMARTNAS_RAG_CANDIDATES", 24, int))
+RAG_CONTEXT_CHARS = max(1000, _value("rag_context_chars", "SMARTNAS_RAG_CONTEXT_CHARS", 12000, int))
+RAG_MULTI_QUERY = _value("rag_multi_query", "SMARTNAS_RAG_MULTI_QUERY", False, bool)
+RAG_HYDE = _value("rag_hyde", "SMARTNAS_RAG_HYDE", False, bool)
+RAG_RERANK = _value("rag_rerank", "SMARTNAS_RAG_RERANK", True, bool)
+RAG_GROUNDING = _value("rag_grounding", "SMARTNAS_RAG_GROUNDING", True, bool)
 
 AUDIT_LOG_PATH = _path("audit_log_path", "SMARTNAS_AUDIT_LOG", "var/log/agent_audit.jsonl")
 AUDIT_LOG_MAX_BYTES = _value("audit_log_max_bytes", "SMARTNAS_AUDIT_LOG_MAX_BYTES", 20 * 1024 * 1024, int)

@@ -32,6 +32,12 @@
   "rag_chunk_overlap": 120,
   "rag_top_k": 6,
   "rag_min_score": 0.28,
+  "rag_candidates": 24,
+  "rag_context_chars": 12000,
+  "rag_multi_query": false,
+  "rag_hyde": false,
+  "rag_rerank": true,
+  "rag_grounding": true,
 
   "audit_log_path": "var/log/agent_audit.jsonl",
   "audit_log_max_bytes": 20971520,
