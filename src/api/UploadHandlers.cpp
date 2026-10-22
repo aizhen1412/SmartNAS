@@ -7,7 +7,11 @@
 #include "smartnas/config/AppConfig.h"
 #include "workflow/HttpUtil.h"
 #include "workflow/WFTaskFactory.h"
+#include "workflow/Workflow.h"
+#include "workflow/Executor.h"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <map>
@@ -16,6 +20,46 @@
 namespace smartnas::api {
 using namespace detail;
 namespace {
+class UploadExecutor {
+    Executor executor;
+    std::array<ExecQueue, 4> queues;
+    std::atomic<unsigned> next{0}, outstanding{0};
+public:
+    UploadExecutor() {
+        if (executor.init(4) < 0) throw std::runtime_error("Upload executor unavailable");
+        for (auto &queue : queues) if (queue.init() < 0) throw std::runtime_error("Upload queue unavailable");
+    }
+    ~UploadExecutor() { executor.deinit(); for (auto &queue : queues) queue.deinit(); }
+    void submit(WFHttpTask *task, std::function<void()> work) {
+        if (outstanding.fetch_add(1) >= 16) {
+            outstanding.fetch_sub(1);
+            task->get_resp()->add_header_pair("Retry-After", "1");
+            send_json_error(task->get_resp(), "Upload queue busy; retry shortly", "503");
+            return;
+        }
+        try {
+            auto *go = WFTaskFactory::create_go_task(&queues[next.fetch_add(1) % queues.size()], &executor,
+                [task, work = std::move(work)] {
+                    try { work(); }
+                    catch (...) { send_json_error(task->get_resp(), "Upload processing failed", "500"); }
+                });
+            go->set_callback([this, task](WFGoTask *finished) {
+                if (finished->get_state() != WFT_STATE_SUCCESS)
+                    send_json_error(task->get_resp(), "Upload worker unavailable", "503");
+                outstanding.fetch_sub(1);
+            });
+            series_of(task)->push_back(go);
+        } catch (...) { outstanding.fetch_sub(1); throw; }
+    }
+};
+void schedule_upload(WFHttpTask *task, bool chunk, std::function<void()> work) {
+    try {
+        // Separate pools keep long whole-file verification from occupying all
+        // chunk writers. Both execution and pending requests are bounded.
+        static UploadExecutor chunks, control;
+        (chunk ? chunks : control).submit(task, std::move(work));
+    } catch (...) { send_json_error(task->get_resp(), "Upload worker unavailable", "503"); }
+}
 std::string storage_id(const std::string &owner, const std::string &hash) {
     const auto seed = owner + "\n" + hash;
     return utils::HashUtil::sha256(seed.data(), seed.size());
@@ -38,6 +82,16 @@ std::map<std::string, std::string> headers(protocol::HttpRequest *req) {
 }
 
 void Router::handle_upload_init(WFHttpTask *task) {
+    schedule_upload(task, false, [task] { perform_upload_init(task); });
+}
+void Router::handle_upload_chunk(WFHttpTask *task) {
+    schedule_upload(task, true, [task] { perform_upload_chunk(task); });
+}
+void Router::handle_upload_merge(WFHttpTask *task) {
+    schedule_upload(task, false, [task] { perform_upload_merge(task); });
+}
+
+void Router::perform_upload_init(WFHttpTask *task) {
     auto *req = task->get_req(); auto *resp = task->get_resp();
     const auto owner = get_authenticated_user(req);
     if (owner.empty()) { send_json_error(resp, "Authentication required", "401"); return; }
@@ -78,7 +132,7 @@ void Router::handle_upload_init(WFHttpTask *task) {
     } catch (...) { send_json_error(resp, "Upload storage unavailable", "500"); }
 }
 
-void Router::handle_upload_chunk(WFHttpTask *task) {
+void Router::perform_upload_chunk(WFHttpTask *task) {
     auto *req = task->get_req(); auto *resp = task->get_resp();
     const auto owner = get_authenticated_user(req);
     if (owner.empty()) { send_json_error(resp, "Authentication required", "401"); return; }
@@ -105,7 +159,7 @@ void Router::handle_upload_chunk(WFHttpTask *task) {
     } catch (...) { send_json_error(resp, "Upload storage unavailable", "500"); }
 }
 
-void Router::handle_upload_merge(WFHttpTask *task) {
+void Router::perform_upload_merge(WFHttpTask *task) {
     auto *req = task->get_req(); auto *resp = task->get_resp();
     const auto owner = get_authenticated_user(req);
     if (owner.empty()) { send_json_error(resp, "Authentication required", "401"); return; }

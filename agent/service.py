@@ -37,7 +37,6 @@ from .config import (
     GENERATION_TOP_P,
     MAX_MARKDOWN_CHARS,
     NAS_CORE_API,
-    RAG_CHUNK_CHARS,
     RAG_TOP_K,
     SUMMARY_CHUNK_CHARS,
     SUMMARY_WORKER_COUNT,
@@ -51,6 +50,7 @@ from .llm_client import (
 )
 from .markdown_service import MarkdownService
 from .rag_store import (
+    embedding_profile,
     health_status as rag_health_status,
     index_markdown_for_rag,
     index_status as rag_index_status,
@@ -439,6 +439,12 @@ def run_summary(file_hash: str, token: str, force: bool = False, cancel_event=No
                 resume=None, on_progress=None):
     result = copy.deepcopy(resume or {})
     stages = result.setdefault("stages", {})
+    profile = embedding_profile()
+    if result.get("embedding_profile") != profile:
+        for stage in ("vector", "keyword"):
+            stages.pop(stage, None)
+        result.pop("rag", None)
+    result["embedding_profile"] = profile
     check_task_cancel(cancel_event)
     filename, markdown_text, cache_hit = convert_file_to_markdown(file_hash, token, force and not resume)
     result.update(filename=filename, hash=file_hash, markdown_chars=len(markdown_text), cache_hit=cache_hit)
@@ -592,6 +598,8 @@ def rebuild_index_for_file(file_hash: str, token: str, force: bool = False) -> D
     }
 
 def rebuild_indexes(token: str, force: bool = False, file_hash: Optional[str] = None, include_keyword: bool = True, retry_result=None) -> Dict[str, Any]:
+    if retry_result and retry_result.get("embedding_profile") != embedding_profile():
+        retry_result = None
     targets = []
     skipped_unsupported = []
     if retry_result is not None:
@@ -642,6 +650,7 @@ def rebuild_indexes(token: str, force: bool = False, file_hash: Optional[str] = 
     request_metadata_sync(token)
     return {
         "status": "success" if not failed and not (keyword and keyword.get("error")) else "partial_success",
+        "embedding_profile": embedding_profile(),
         "target_count": len(targets),
         "indexed_count": len(indexed),
         "failed_count": len(failed),
@@ -824,12 +833,18 @@ def summarize_status_endpoint(task_id: str, authorization: Optional[str] = Heade
         return task
 
 @app.get("/api/agent/summarize/tasks")
-def summarize_tasks_endpoint(authorization: Optional[str] = Header(None)):
+def summarize_tasks_endpoint(authorization: Optional[str] = Header(None), ids: Optional[str] = None, compact: bool = False):
     token = require_bearer_token(authorization)
     owner = get_user_identity(token)
+    requested = set(ids.split(",")) if ids else None
+    if requested and len(requested) > 200:
+        raise HTTPException(status_code=400, detail="一次最多查询 200 个任务")
     with summary_tasks_lock:
-        tasks = [task for task in summary_tasks.values() if task.get("owner") == owner]
-        result = {"tasks": tasks[-100:]}
+        candidates = (summary_tasks.get(task_id) for task_id in requested) if requested else summary_tasks.values()
+        tasks = [task for task in candidates if task and task.get("owner") == owner]
+        if requested is None:
+            tasks = tasks[-100:]
+        result = {"tasks": [{k: v for k, v in task.items() if not compact or k != "result"} for task in tasks]}
         audit_event(owner, "summary_tasks_list", "success", result=result)
         return result
 

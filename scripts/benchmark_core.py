@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from test_core_api import CoreApiIntegrationTests
@@ -98,12 +99,39 @@ def main():
             if status != 200 or len(json.loads(body)["files"]) != min(100, args.files):
                 raise RuntimeError("Listing failed")
             payload_bytes = len(body.encode())
+        # Compare deep OFFSET and its equivalent cursor in the same warm DB.
+        deep_offset = max(0, args.files * 9 // 10)
+        params = {"dir": "/listing", "limit": 100, "offset": deep_offset}
+        deep_cursor = None
+        if deep_offset:
+            _, anchor = case.request_json("GET", "/api/list?" + urlencode({**params, "limit": 1, "offset": deep_offset - 1}), headers=auth)
+            deep_cursor = anchor.get("nextCursor")
+        def timed_lists(parameters):
+            elapsed = []
+            for _ in range(20):
+                begin = time.perf_counter()
+                status, page = case.request_json("GET", "/api/list?" + urlencode(parameters), headers=auth)
+                elapsed.append((time.perf_counter() - begin) * 1000)
+                if status != 200:
+                    raise RuntimeError("Deep listing failed")
+            return sorted(elapsed)[math.ceil(.95 * len(elapsed)) - 1], [f["hash"] for f in page["files"]]
+        offset_p95, expected = timed_lists(params)
+        cursor_p95 = None
+        if deep_cursor:
+            cursor_p95, found = timed_lists({**params, "cursor": deep_cursor})
+            if found != expected:
+                raise RuntimeError("Cursor and offset pages disagree")
+        search_p95, found = timed_lists({"dir": "/listing", "q": f"file-{args.files - 1:07d}.txt"})
+        if len(found) != 1:
+            raise RuntimeError("Substring search returned incorrect results")
         print(json.dumps({"scope": "isolated loopback; warm cache; not real NAS/network throughput",
                           "size_mib": args.size_mib, "files": args.files, "concurrency": args.concurrency,
                           "chunk_mib": args.chunk_mib, "client_hash_ms": hash_ms,
                           "upload_mib_s": args.size_mib / upload_seconds, "merge_ms": merge_ms,
                           "download_verified_mib_s": args.size_mib / download_seconds,
                           "listing_p95_ms": sorted(times)[math.ceil(.95 * len(times)) - 1],
+                          "deep_offset": deep_offset, "deep_offset_p95_ms": offset_p95,
+                          "deep_cursor_p95_ms": cursor_p95, "substring_search_p95_ms": search_p95,
                           "listing_bytes": payload_bytes, "sampled_core_peak_rss_kib": peak_rss[0]}, indent=2))
     finally:
         stop.set()

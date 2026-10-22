@@ -18,6 +18,63 @@
 #include <algorithm>
 #include <cctype>
 #include <memory>
+#include <mutex>
+#include <sys/stat.h>
+
+namespace {
+struct CachedAsset { struct stat stamp{}; std::string content, etag; };
+void serve_asset(WFHttpTask *task, const std::string &path, const std::string &type) {
+    static std::mutex mutex;
+    static std::map<std::string, std::shared_ptr<CachedAsset>> assets;
+    auto *response = task->get_resp();
+    struct stat stamp{};
+    if (stat(path.c_str(), &stamp) != 0 || !S_ISREG(stamp.st_mode)) {
+        response->set_status_code("404"); return;
+    }
+    std::shared_ptr<CachedAsset> asset;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto &cached = assets[path];
+        if (!cached || cached->stamp.st_size != stamp.st_size || cached->stamp.st_ino != stamp.st_ino ||
+            cached->stamp.st_mtim.tv_sec != stamp.st_mtim.tv_sec || cached->stamp.st_mtim.tv_nsec != stamp.st_mtim.tv_nsec ||
+            cached->stamp.st_ctim.tv_sec != stamp.st_ctim.tv_sec || cached->stamp.st_ctim.tv_nsec != stamp.st_ctim.tv_nsec) {
+            std::ifstream input(path, std::ios::binary);
+            if (!input) { response->set_status_code("404"); return; }
+            std::stringstream buffer; buffer << input.rdbuf();
+            if (input.bad()) { response->set_status_code("500"); return; }
+            auto fresh = std::make_shared<CachedAsset>();
+            fresh->stamp = stamp;
+            fresh->content = buffer.str();
+            fresh->etag = "\"" + smartnas::utils::HashUtil::sha256(fresh->content.data(), fresh->content.size()) + "\"";
+            cached = std::move(fresh);
+        }
+        asset = cached;
+    }
+    response->add_header_pair("Content-Type", type);
+    response->add_header_pair("ETag", asset->etag);
+    // Stable URLs revalidate on updates; only matching content-version URLs
+    // may be cached permanently, including the formerly immutable WASM URL.
+    const auto version = smartnas::api::detail::get_query_value(task->get_req()->get_request_uri(), "v");
+    response->add_header_pair("Cache-Control", version == asset->etag.substr(1, asset->etag.size() - 2)
+        ? "public, max-age=31536000, immutable" : "no-cache");
+    protocol::HttpHeaderCursor headers(task->get_req());
+    std::string condition;
+    if (headers.find("If-None-Match", condition) || headers.find("if-none-match", condition)) {
+        std::istringstream values(condition);
+        std::string value;
+        while (std::getline(values, value, ',')) {
+            const auto start = value.find_first_not_of(" \t"), end = value.find_last_not_of(" \t");
+            if (start == std::string::npos) continue;
+            value = value.substr(start, end - start + 1);
+            if (value.rfind("W/", 0) == 0) value.erase(0, 2);
+            if (value == "*" || value == asset->etag) { response->set_status_code("304"); return; }
+        }
+    }
+    if (task->get_req()->get_method() == std::string("HEAD"))
+        response->add_header_pair("Content-Length", std::to_string(asset->content.size()));
+    else response->append_output_body(asset->content);
+}
+}
 
 namespace smartnas
 {
@@ -27,30 +84,7 @@ namespace smartnas
 
         void Router::handle_home(WFHttpTask *task)
         {
-            auto *resp = task->get_resp();
-
-            // 1. 打开网页文件
-            std::ifstream file(smartnas::config::AppConfig::get_instance().web_path("index.html"));
-            if (file.is_open())
-            {
-                // 2. 将文件内容读取到内存缓冲区
-                std::stringstream buffer;
-                buffer << file.rdbuf();
-                std::string content = buffer.str();
-
-                // 3. 设置响应头：极其重要！告诉浏览器这是一个 HTML 网页
-                resp->add_header_pair("Content-Type", "text/html; charset=utf-8");
-
-                // 4. 发送网页数据
-                resp->append_output_body(content.c_str(), content.size());
-            }
-            else
-            {
-                // 如果找不到网页文件，返回报错
-                resp->set_status_code("404");
-                resp->append_output_body("<html><body><h1>Error 404: UI Source Not Found</h1><p>Please check if web/index.html exists.</p></body></html>");
-                resp->add_header_pair("Content-Type", "text/html");
-            }
+            serve_asset(task, smartnas::config::AppConfig::get_instance().web_path("index.html").string(), "text/html; charset=utf-8");
         }
 
         void Router::handle_runtime_config(WFHttpTask *task)
@@ -68,21 +102,7 @@ namespace smartnas
 
         void Router::handle_hash_wasm_script(WFHttpTask *task)
         {
-            auto *resp = task->get_resp();
-            std::ifstream file(smartnas::config::AppConfig::get_instance().web_path("vendor/hash-wasm-sha256.umd.min.js"), std::ios::binary);
-            if (!file.is_open())
-            {
-                resp->set_status_code("404");
-                resp->append_output_body("Vendor script not found");
-                return;
-            }
-
-            std::stringstream buffer;
-            buffer << file.rdbuf();
-            const std::string content = buffer.str();
-            resp->add_header_pair("Content-Type", "application/javascript; charset=utf-8");
-            resp->add_header_pair("Cache-Control", "public, max-age=31536000, immutable");
-            resp->append_output_body(content.c_str(), content.size());
+            serve_asset(task, smartnas::config::AppConfig::get_instance().web_path("vendor/hash-wasm-sha256.umd.min.js").string(), "application/javascript; charset=utf-8");
         }
 
         void Router::handle_static_asset(WFHttpTask *task)
@@ -117,12 +137,8 @@ namespace smartnas
                     (name.substr(dot) != ".woff2" && name.substr(dot) != ".ttf")) {
                     resp->set_status_code("404"); return;
                 }
-                std::ifstream font(config.web_path("vendor/fontawesome/webfonts/" + name), std::ios::binary);
-                if (!font) { resp->set_status_code("404"); return; }
-                std::stringstream buffer; buffer << font.rdbuf();
-                resp->add_header_pair("Content-Type", name.substr(dot) == ".woff2" ? "font/woff2" : "font/ttf");
-                resp->add_header_pair("Cache-Control", "public, max-age=86400");
-                resp->append_output_body(buffer.str()); return;
+                serve_asset(task, config.web_path("vendor/fontawesome/webfonts/" + name).string(),
+                    name.substr(dot) == ".woff2" ? "font/woff2" : "font/ttf"); return;
             }
             const auto asset = assets.find(url);
             if (asset == assets.end())
@@ -132,19 +148,7 @@ namespace smartnas
                 return;
             }
 
-            std::ifstream file(asset->second.first, std::ios::binary);
-            if (!file.is_open())
-            {
-                resp->set_status_code("404");
-                resp->append_output_body("Asset file unavailable");
-                return;
-            }
-            std::stringstream buffer;
-            buffer << file.rdbuf();
-            const std::string content = buffer.str();
-            resp->add_header_pair("Content-Type", asset->second.second);
-            resp->add_header_pair("Cache-Control", "no-cache");
-            resp->append_output_body(content.c_str(), content.size());
+            serve_asset(task, asset->second.first, asset->second.second);
         }
 
     } // namespace api

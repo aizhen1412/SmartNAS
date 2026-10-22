@@ -8,13 +8,14 @@ namespace smartnas
 
         bool DatabaseManager::get_file_metadata(const std::string &hash, core::FileMetadata &out_meta)
         {
-            std::lock_guard<std::mutex> lock(mtx_);
+            auto reader = read_connection();
+            auto *db = reader.get();
 
             std::string sql = "SELECT file_name, file_size, storage_path, upload_time, owner, summary, tags, directory, deleted, deleted_time FROM files WHERE file_hash = ? LIMIT 1;";
             sqlite3_stmt *stmt;
             bool found = false;
 
-            if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
+            if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
             {
                 sqlite3_bind_text(stmt, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
                 if (sqlite3_step(stmt) == SQLITE_ROW)
@@ -47,11 +48,12 @@ namespace smartnas
 
         bool DatabaseManager::get_user_file_metadata(const std::string &username, const std::string &hash, core::FileMetadata &out_meta)
         {
-            std::lock_guard<std::mutex> lock(mtx_);
+            auto reader = read_connection();
+            auto *db = reader.get();
             std::string sql = "SELECT file_name, file_size, storage_path, upload_time, owner, summary, tags, directory, deleted, deleted_time FROM files WHERE file_hash = ? AND owner = ? ORDER BY deleted ASC, id DESC LIMIT 1;";
             sqlite3_stmt *stmt;
             bool found = false;
-            if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
+            if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
             {
                 sqlite3_bind_text(stmt, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);
@@ -82,13 +84,14 @@ namespace smartnas
 
         bool DatabaseManager::exists(const std::string &hash)
         {
-            std::lock_guard<std::mutex> lock(mtx_);
+            auto reader = read_connection();
+            auto *db = reader.get();
 
             std::string sql = "SELECT 1 FROM files WHERE file_hash = ? LIMIT 1;";
             sqlite3_stmt *stmt;
             bool found = false;
 
-            if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
+            if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
             {
                 sqlite3_bind_text(stmt, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
                 if (sqlite3_step(stmt) == SQLITE_ROW)
@@ -102,13 +105,14 @@ namespace smartnas
 
         bool DatabaseManager::user_has_file(const std::string &username, const std::string &hash)
         {
-            std::lock_guard<std::mutex> lock(mtx_);
+            auto reader = read_connection();
+            auto *db = reader.get();
 
             std::string sql = "SELECT 1 FROM files WHERE file_hash = ? AND owner = ? AND deleted = 0 LIMIT 1;";
             sqlite3_stmt *stmt;
             bool found = false;
 
-            if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
+            if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
             {
                 sqlite3_bind_text(stmt, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(stmt, 2, username.c_str(), -1, SQLITE_TRANSIENT);

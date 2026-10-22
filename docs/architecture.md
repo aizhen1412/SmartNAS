@@ -57,17 +57,17 @@ Core 是数据和权限的唯一事实来源。Agent 不直接读取 Core 数据
 - `src/api/RouterInternal.h`：API 层私有工具声明，不暴露给其他模块。
 - `src/api/RouterInternal.cpp`：查询参数、JSON 校验、目录规范化、动态 JWT secret。
 - `src/api/AuthHandlers.cpp`：唯一使用者登录，无网络注册入口。
-- `src/api/UploadHandlers.cpp`：统一分片上传：初始化、分片写入、合并与 hash 校验。
+- `src/api/UploadHandlers.cpp`：有界工作池中的上传初始化、分片写入、提交和 hash 校验，队列满载返回 503。
 - `src/api/FileReadHandlers.cpp`：列表、下载、预览、Range 响应和 Agent 全量文件接口。
 - `src/api/FileMutationHandlers.cpp`：删除、恢复、永久删除、重命名、移动和统计。
 - `src/api/FolderHandlers.cpp`：文件夹创建、重命名、移动、删除和列表。
 - `src/api/AgentMetadataHandlers.cpp`：供 Agent 使用的文件搜索、摘要和标签写回接口。
-- `src/api/StaticHandlers.cpp`：首页、前端 CSS/JS、hash-wasm 和浏览器运行时配置。
+- `src/api/StaticHandlers.cpp`：首页、前端 CSS/JS、hash-wasm 和浏览器运行时配置；静态内容内存缓存及 ETag/304 校验。
 
 ### 文件存储
 
-- `include/smartnas/core/FileManager.h`：文件与分片存储接口。
-- `src/core/FileManager.cpp`：配置驱动的数据路径、文件读写、分片合并、合并期 SHA-256、删除和范围读取。
+- `include/smartnas/core/FileManager.h`、`src/core/FileManager.cpp`：内容锁、原子发布、删除及物理文件大小检查。
+- `include/smartnas/core/UploadStore.h`、`src/core/UploadStore.cpp`：单临时文件定位写入、并发分片检查点合并、断点恢复、整文件校验和过期会话清理。
 - `include/smartnas/core/FileMetadata.h`：文件和文件夹元数据结构。
 - `include/smartnas/core/User.h`：用户数据结构。
 - `include/smartnas/utils/HashUtil.h`：hash 与 URL 解码接口。
@@ -76,11 +76,11 @@ Core 是数据和权限的唯一事实来源。Agent 不直接读取 Core 数据
 ### SQLite
 
 - `include/smartnas/db/DatabaseManager.h`：兼容 facade；调用方不依赖具体 repository 文件。
-- `src/db/DatabaseManager.cpp`：连接生命周期、schema 创建和迁移。
+- `src/db/DatabaseManager.cpp`：串行写连接、4 个只读连接、schema 创建和迁移，及可选 trigram FTS 索引。
 - `src/db/UserRepository.cpp`：本机首次启动初始化唯一使用者、兼容旧账号选择及密码认证 SQL。
 - `src/db/FileWriteRepository.cpp`：文件元数据、摘要和标签写入。
 - `src/db/FileLookupRepository.cpp`：单文件、归属、存在性和引用计数查询。
-- `src/db/FileQueryRepository.cpp`：目录列表、全量列表、回收站、搜索和容量统计。
+- `src/db/FileQueryRepository.cpp`：游标/offset 分页、按连接失效的计数缓存、保持子串语义的 trigram 搜索，以及全量列表、回收站和容量统计。
 - `src/db/FileMutationRepository.cpp`：文件删除、恢复、重命名和移动。
 - `src/db/FolderRepository.cpp`：文件夹写入、空目录删除和目录树事务移动。
 

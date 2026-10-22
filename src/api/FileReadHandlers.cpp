@@ -145,15 +145,21 @@ namespace smartnas
                 if (limit < 1 || limit > 200 || offset < 0) throw std::invalid_argument("pagination");
             } catch (...) { resp->set_status_code("400"); resp->append_output_body("{\"error\":\"Invalid pagination\"}"); return; }
             long long total = 0, summaries = 0;
-            auto files = db::DatabaseManager::get_instance().get_file_page(username, directory, deleted,
+            std::string next_cursor;
+            std::vector<core::FileMetadata> files;
+            try { files = db::DatabaseManager::get_instance().get_file_page(username, directory, deleted,
                 get_query_value(uri, "q"), get_query_value(uri, "sort"), get_query_value(uri, "desc") != "0",
-                limit, offset, total, summaries);
+                limit, offset, total, summaries, get_query_value(uri, "cursor"), next_cursor); }
+            catch (const std::invalid_argument &) {
+                resp->set_status_code("400"); resp->append_output_body("{\"error\":\"Invalid listing cursor\"}"); return;
+            }
             auto folders = deleted ? std::vector<core::FolderMetadata>{} :
                 db::DatabaseManager::get_instance().get_user_folders(username, directory);
 
             // 4. 手动构造 JSON 字符串
             std::string json = "{\"total\":" + std::to_string(total) + ",\"summaries\":" + std::to_string(summaries) +
                 ",\"offset\":" + std::to_string(offset) + ",\"limit\":" + std::to_string(limit) +
+                ",\"nextCursor\":\"" + escape_json_string(next_cursor) + "\"" +
                 ",\"directory\":\"" + escape_json_string(directory) + "\",\"folders\":[";
             bool first_folder = true;
             if (!deleted)

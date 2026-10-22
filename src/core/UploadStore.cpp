@@ -106,15 +106,50 @@ bool UploadState::write(int index, const void *data, size_t bytes) {
     int done = open((path / "done").c_str(), O_RDWR | O_NOFOLLOW);
     if (done < 0) { close(fd); return false; }
     char marker = 0;
-    // Invalidate before overwriting a previously acknowledged chunk.
-    bool ok = write_all(done, &marker, 1, index) && fdatasync(done) == 0;
-    if (ok) ok = write_all(fd, data, bytes, static_cast<off_t>(index) * chunk_size) && fdatasync(fd) == 0;
-    marker = 1;
-    if (ok) ok = write_all(done, &marker, 1, index) && fdatasync(done) == 0;
+    bool ok = pread(done, &marker, 1, index) == 1;
+    // Only retries of durable chunks need invalidation before overwriting.
+    if (ok && marker != 0) {
+        marker = 0;
+        ok = write_all(done, &marker, 1, index) && fdatasync(done) == 0;
+    }
+    if (ok) ok = write_all(fd, data, bytes, static_cast<off_t>(index) * chunk_size);
+    if (ok) ok = checkpoint(fd, done, index);
     close(done); close(fd);
     std::error_code ec;
     std::filesystem::last_write_time(path / "state", std::filesystem::file_time_type::clock::now(), ec);
     return ok && !ec;
+}
+
+bool UploadState::checkpoint(int data_fd, int done_fd, int index) {
+    auto ticket = std::make_shared<Checkpoint>();
+    ticket->index = index;
+    std::unique_lock<std::mutex> lock(checkpoint_mutex);
+    pending.push_back(ticket);
+    checkpoint_changed.notify_all();
+    if (checkpoint_running) {
+        checkpoint_changed.wait(lock, [&] { return ticket->finished; });
+        return ticket->ok;
+    }
+    checkpoint_running = true;
+    do {
+        // Briefly gather concurrent writes. Success is acknowledged only after
+        // both data and all completion markers in this group are durable.
+        checkpoint_changed.wait_for(lock, std::chrono::milliseconds(1), [&] { return pending.size() >= 4; });
+        std::vector<std::shared_ptr<Checkpoint>> group;
+        group.swap(pending);
+        lock.unlock();
+        bool ok = fdatasync(data_fd) == 0;
+        const char marker = 1;
+        if (ok) for (const auto &item : group) {
+            if (!write_all(done_fd, &marker, 1, item->index)) { ok = false; break; }
+        }
+        if (ok) ok = fdatasync(done_fd) == 0;
+        lock.lock();
+        for (const auto &item : group) { item->ok = ok; item->finished = true; }
+        checkpoint_changed.notify_all();
+    } while (!pending.empty());
+    checkpoint_running = false;
+    return ticket->ok;
 }
 
 std::string UploadState::digest() const {
@@ -135,7 +170,7 @@ void cleanup_uploads() {
     std::lock_guard<std::mutex> lock(states_mutex);
     static auto last = std::chrono::steady_clock::time_point{};
     const auto now = std::chrono::steady_clock::now();
-    if (now - last < std::chrono::minutes(10)) return;
+    if (last != std::chrono::steady_clock::time_point{} && now - last < std::chrono::minutes(10)) return;
     last = now;
     const auto root = config::AppConfig::get_instance().data_dir() / ".uploads";
     const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * 7);

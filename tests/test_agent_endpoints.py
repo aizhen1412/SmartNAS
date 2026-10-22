@@ -168,6 +168,36 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(second['status'], 'success')
             self.assertEqual(vector.call_count, 1)
 
+    async def test_summary_retry_after_model_change_reindexes_without_regenerating_summary(self):
+        service = self.service
+        with patch.object(service, 'convert_file_to_markdown', return_value=('a.txt', 'text', True)), patch.object(
+            service, 'build_summary', return_value='summary'
+        ) as summary, patch.object(service, 'build_tags', return_value=['tag']), patch.object(
+            service, 'update_core_summary'
+        ), patch.object(service, 'update_core_tags'), patch.object(
+            service, 'index_markdown_for_rag', return_value=2
+        ) as vector, patch.object(service, 'rebuild_keyword_index', side_effect=[RuntimeError('offline'), {}]), patch.object(
+            service, 'request_metadata_sync'
+        ):
+            with patch.object(service, 'embedding_profile', return_value='old-model'):
+                first = service.run_summary('a', 'Bearer test')
+            with patch.object(service, 'embedding_profile', return_value='new-model'):
+                second = service.run_summary('a', 'Bearer test', resume=first)
+            self.assertEqual(second['status'], 'success')
+            self.assertEqual(vector.call_count, 2)
+            self.assertEqual(summary.call_count, 1)
+
+    async def test_index_retry_after_model_change_scans_new_namespace(self):
+        service = self.service
+        with patch.object(service, 'find_missing_index_files', return_value={'missing': [{'hash': 'a'}], 'skipped_unsupported': []}), patch.object(
+            service, 'vector_batch', side_effect=lambda token: nullcontext()
+        ), patch.object(service, 'rebuild_index_for_file', return_value={'hash': 'a', 'indexed': True}) as vector, patch.object(
+            service, 'rebuild_keyword_index', return_value={}
+        ), patch.object(service, 'request_metadata_sync'):
+            result = service.rebuild_indexes('Bearer test', retry_result={'embedding_profile': 'old-model', 'failed': [], 'keyword': {}})
+            self.assertEqual(result['status'], 'success')
+            self.assertEqual(vector.call_count, 1)
+
     async def test_missing_auth_rejected_before_query(self):
         service = self.service
         with patch.object(service, "answer_question") as answer:
@@ -175,6 +205,18 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
                 await service.chat_endpoint(service.ChatRequest(prompt="question"), None)
             self.assertEqual(error.exception.status_code, 401)
             answer.assert_not_called()
+
+    async def test_batch_poll_can_find_old_tasks_without_leaking_other_owners_or_large_results(self):
+        service = self.service
+        tasks = {str(i): {'id': str(i), 'hash': str(i), 'owner': 'alice', 'result': 'large', 'status': 'running'} for i in range(250)}
+        tasks['private'] = {'id': 'private', 'owner': 'bob', 'result': 'secret'}
+        with patch.object(service, 'get_user_identity', return_value='alice'), patch.dict(service.summary_tasks, tasks, clear=True):
+            result = service.summarize_tasks_endpoint('Bearer test', ids='0,1,private', compact=True)
+            self.assertEqual({task['id'] for task in result['tasks']}, {'0', '1'})
+            self.assertTrue(all('result' not in task for task in result['tasks']))
+            with self.assertRaises(service.HTTPException) as error:
+                service.summarize_tasks_endpoint('Bearer test', ids=','.join(str(i) for i in range(201)), compact=True)
+            self.assertEqual(error.exception.status_code, 400)
 
     async def test_background_control_is_user_scoped(self):
         service = self.service

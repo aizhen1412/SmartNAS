@@ -150,48 +150,78 @@
             }
         }
 
+        let summaryPollInFlight = false;
         function ensureSummaryPolling() {
-            if (summaryPollTimer) return;
-            summaryPollTimer = setInterval(pollSummaryTasks, 1800);
-            pollSummaryTasks();
+            if (summaryPollTimer || summaryPollInFlight) return;
+            void pollSummaryTasks();
         }
 
         async function pollSummaryTasks() {
+            if (summaryPollInFlight) return;
             const token = getAuthToken();
             if (!token) return;
-
             const activeTasks = Object.values(summaryTasksByHash).filter(t => ['pending', 'running', 'cancel_requested'].includes(t.status));
             if (activeTasks.length === 0) {
-                clearInterval(summaryPollTimer);
+                if (summaryPollTimer) clearTimeout(summaryPollTimer);
                 summaryPollTimer = null;
                 updateStats();
                 return;
             }
-
-            let shouldRefresh = false;
-            await Promise.all(activeTasks.map(async task => {
-                try {
-                    const response = await fetch(`${AGENT_BASE}/api/agent/summarize/status/${task.id}`, {
-                        headers: { 'Authorization': `Bearer ${token}` }
-                    });
-                    const data = await response.json();
-                    if (response.ok) {
-                        summaryTasksByHash[data.hash] = data;
-                        if (['success', 'partial_success', 'failed', 'cancelled'].includes(data.status)) {
-                            shouldRefresh = true;
-                            if (data.status === 'success') showToast("摘要和标签已生成");
-                            if (data.status === 'partial_success') showToast(`部分完成：${data.message}，可重试未完成阶段`, true);
-                            if (data.status === 'failed') showToast(`摘要和标签失败: ${data.message}`, true);
+            summaryPollInFlight = true;
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 15000);
+            try {
+                if (!document.hidden) {
+                    let shouldRefresh = false;
+                    for (let start = 0; start < activeTasks.length; start += 200) {
+                        const params = new URLSearchParams({compact: 'true',
+                            ids: activeTasks.slice(start, start + 200).map(task => task.id).join(',')});
+                        const response = await fetch(`${AGENT_BASE}/api/agent/summarize/tasks?${params}`, {
+                            headers: {Authorization: `Bearer ${token}`}, signal: controller.signal
+                        });
+                        if (!response.ok) throw new Error(`任务查询失败 (${response.status})`);
+                        const data = await response.json();
+                        if (token !== getAuthToken()) return;
+                        for (const task of data.tasks || []) {
+                            const previous = summaryTasksByHash[task.hash];
+                            if (!previous || previous.id !== task.id) continue;
+                            summaryTasksByHash[task.hash] = task;
+                            if (['success', 'partial_success', 'failed', 'cancelled'].includes(task.status)
+                                && ['pending', 'running', 'cancel_requested'].includes(previous.status)) {
+                                shouldRefresh = true;
+                                if (task.status === 'success') showToast("摘要和标签已生成");
+                                if (task.status === 'partial_success') showToast(`部分完成：${task.message}，可重试未完成阶段`, true);
+                                if (task.status === 'failed') showToast(`摘要和标签失败: ${task.message}`, true);
+                            }
                         }
                     }
-                } catch (e) {
-                    console.error("摘要状态轮询失败:", e);
+                    if (shouldRefresh) void fetchFileList(true);
+                    updateStats();
+                    applyFilterAndSort();
                 }
-            }));
+            } catch (error) {
+                console.error('摘要状态轮询失败:', error);
+            } finally {
+                clearTimeout(timeout);
+                summaryPollInFlight = false;
+                const active = Object.values(summaryTasksByHash).some(t => ['pending', 'running', 'cancel_requested'].includes(t.status));
+                if (getAuthToken() && active) {
+                    summaryPollTimer = setTimeout(() => {
+                        summaryPollTimer = null;
+                        void pollSummaryTasks();
+                    }, document.hidden ? 15000 : 1800);
+                }
+            }
+        }
 
-            if (shouldRefresh) fetchFileList(true);
-            updateStats();
-            applyFilterAndSort();
+        if (typeof document !== 'undefined' && document.addEventListener) {
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden && summaryPollTimer) {
+                    clearTimeout(summaryPollTimer);
+                    summaryPollTimer = null;
+                    ensureSummaryPolling();
+                }
+            });
         }
 
         async function cancelSummaryTask(taskId) {

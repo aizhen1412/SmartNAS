@@ -70,6 +70,7 @@ class StorageTests(unittest.TestCase):
             self.skipTest('numpy unavailable')
         with tempfile.TemporaryDirectory() as tmp, patch.object(rag_store, 'vector_namespace_dir', return_value=Path(tmp)), patch.object(
             rag_store, 'encode_texts', side_effect=lambda texts: rag_store.np.asarray([[1, 0]] * len(texts))
+        ), patch.object(rag_store, 'split_markdown_for_rag', side_effect=lambda text: [text]
         ), patch.object(vector_repository, 'replace_files', wraps=vector_repository.replace_files) as commit:
             with rag_store.vector_batch('token'):
                 rag_store.index_markdown_for_rag('a', 'a.txt', 'alpha', 'token')

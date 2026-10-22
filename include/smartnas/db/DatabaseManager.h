@@ -4,6 +4,9 @@
 #include <mutex>
 #include <vector>
 #include <functional>
+#include <array>
+#include <atomic>
+#include <unordered_map>
 #include "smartnas/core/FileMetadata.h"
 #include "smartnas/core/User.h"
 
@@ -50,7 +53,8 @@ namespace smartnas
             std::vector<core::FileMetadata> get_deleted_files(const std::string &username);
             std::vector<core::FileMetadata> get_file_page(const std::string &owner, const std::string &directory,
                 bool deleted, const std::string &query, const std::string &sort, bool descending,
-                int limit, int offset, long long &total, long long &summaries);
+                int limit, int offset, long long &total, long long &summaries,
+                const std::string &cursor, std::string &next_cursor);
             long long get_user_storage_usage(const std::string &username);
             std::vector<core::FileMetadata> search_files_by_summary(const std::string &owner, const std::string &keyword);
 
@@ -65,8 +69,23 @@ namespace smartnas
             DatabaseManager() : db_(nullptr) {}
             bool create_owner(const std::string &username, const std::string &password);
             std::string owner_;
+            bool search_fts_ = false;
             sqlite3 *db_;
             std::mutex mtx_;
+            struct ReadSlot {
+                sqlite3 *db = nullptr;
+                std::mutex mutex;
+                int version = -1;
+                std::unordered_map<std::string, long long> counts;
+            };
+            struct ReadLease {
+                ReadSlot &slot;
+                std::unique_lock<std::mutex> lock;
+                sqlite3 *get() const { return slot.db; }
+            };
+            std::array<ReadSlot, 4> readers_;
+            std::atomic<unsigned> next_reader_{0};
+            ReadLease read_connection();
         };
 
     } // namespace db

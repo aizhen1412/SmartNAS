@@ -5,6 +5,7 @@ import shutil
 from contextlib import contextmanager
 from collections import OrderedDict
 from . import vector_repository
+from .embedding_text import split_token_windows
 import threading
 import time
 from pathlib import Path
@@ -14,8 +15,8 @@ from fastapi import HTTPException
 
 from .config import (
     EMBEDDING_MODEL_NAME,
-    RAG_CHUNK_CHARS,
-    RAG_CHUNK_OVERLAP,
+    RAG_CHUNK_TOKENS,
+    RAG_CHUNK_OVERLAP_TOKENS,
     RAG_MIN_SCORE,
     RAG_TOP_K,
     VECTOR_DIR,
@@ -88,64 +89,52 @@ def encode_texts(texts: List[str]):
     if not texts:
         return np.zeros((0, 0), dtype="float32")
 
+    wait_background()
+    with embedding_generation_lock:
+        model = get_embedding_model()
     batches = []
     for offset in range(0, len(texts), EMBEDDING_BATCH_SIZE):
-        wait_background()
-        with embedding_generation_lock:
-            model = get_embedding_model()
-            batches.append(model.encode(
-                texts[offset:offset + EMBEDDING_BATCH_SIZE],
-                batch_size=EMBEDDING_BATCH_SIZE,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            ))
+        windows, owners = [], []
+        batch = texts[offset:offset + EMBEDDING_BATCH_SIZE]
+        for owner, text in enumerate(batch):
+            pieces = split_token_windows(text, model.tokenizer, model.max_seq_length) or [""]
+            windows.extend(pieces)
+            owners.extend([owner] * len(pieces))
+        sums = None
+        for start in range(0, len(windows), EMBEDDING_BATCH_SIZE):
+            wait_background()
+            with embedding_generation_lock:
+                vectors = np.asarray(model.encode(
+                    windows[start:start + EMBEDDING_BATCH_SIZE],
+                    batch_size=EMBEDDING_BATCH_SIZE,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                ), dtype="float32")
+            if sums is None:
+                sums = np.zeros((len(batch), vectors.shape[1]), dtype="float32")
+            np.add.at(sums, owners[start:start + len(vectors)], vectors)
+        # A long metadata record or query still produces one vector, incorporating
+        # every window instead of silently truncating the summary after 128 tokens.
+        norms = np.linalg.norm(sums, axis=1, keepdims=True)
+        batches.append(sums / np.maximum(norms, 1e-12))
     return np.concatenate(batches).astype("float32", copy=False)
 
 
-def split_text(value: str, max_chars: int) -> List[str]:
-    chunks = []
-    current = []
-    current_len = 0
-
-    for paragraph in value.splitlines():
-        if len(paragraph) > max_chars:
-            if current:
-                chunks.append("\n".join(current).strip())
-                current = []
-                current_len = 0
-            chunks.extend(paragraph[i:i + max_chars] for i in range(0, len(paragraph), max_chars))
-            continue
-        addition = len(paragraph) + 1
-        if current and current_len + addition > max_chars:
-            chunks.append("\n".join(current).strip())
-            current = []
-            current_len = 0
-        current.append(paragraph)
-        current_len += addition
-
-    if current:
-        chunks.append("\n".join(current).strip())
-
-    return [chunk for chunk in chunks if chunk]
-
-
-def split_markdown_for_rag(value: str, max_chars: int, overlap: int) -> List[str]:
-    chunks = split_text(value, max_chars)
-    if overlap <= 0 or len(chunks) < 2:
-        return chunks
-
-    overlapped = []
-    previous_tail = ""
-    for chunk in chunks:
-        text = f"{previous_tail}\n{chunk}".strip() if previous_tail else chunk
-        overlapped.append(text)
-        previous_tail = chunk[-overlap:]
-    return overlapped
+def split_markdown_for_rag(value: str) -> List[str]:
+    wait_background()
+    with embedding_generation_lock:
+        model = get_embedding_model()
+    return split_token_windows(value, model.tokenizer, model.max_seq_length,
+                               RAG_CHUNK_TOKENS, RAG_CHUNK_OVERLAP_TOKENS)
 
 
 def vector_namespace(token: str) -> str:
     username = get_user_identity(token)
     return hashlib.sha256(username.encode("utf-8")).hexdigest()[:24]
+
+
+def embedding_profile() -> str:
+    return f"{EMBEDDING_MODEL_NAME}|token-windows-v1|{RAG_CHUNK_TOKENS}|{RAG_CHUNK_OVERLAP_TOKENS}"
 
 
 def vector_namespace_dir(token: str) -> Path:
@@ -154,7 +143,9 @@ def vector_namespace_dir(token: str) -> Path:
     if not path.exists() and legacy.exists() and legacy != path:
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(legacy), str(path))
-    return path
+    # The unversioned directory belongs to the original BGE model. Keep it for
+    # rollback, and isolate all three indexes by model and token-window format.
+    return path / "models" / hashlib.sha256(embedding_profile().encode("utf-8")).hexdigest()[:24]
 
 
 def vector_chunks_path(token: str) -> Path:
@@ -287,7 +278,7 @@ def reconcile_vector_store(token: str) -> Dict[str, int]:
 
 
 def index_markdown_for_rag(file_hash: str, filename: str, markdown_text: str, token: str) -> int:
-    raw_chunks = split_markdown_for_rag(markdown_text, RAG_CHUNK_CHARS, RAG_CHUNK_OVERLAP)
+    raw_chunks = split_markdown_for_rag(markdown_text)
     raw_chunks = [chunk for chunk in raw_chunks if chunk.strip()]
     if not raw_chunks:
         return 0
@@ -392,8 +383,8 @@ def health_status() -> Dict[str, Any]:
         "persistent_faiss": False,
         "vector_storage": "sqlite-transactional",
         "faiss_snapshot": faiss is not None,
-        "chunk_chars": RAG_CHUNK_CHARS,
-        "chunk_overlap": RAG_CHUNK_OVERLAP,
+        "chunk_tokens": RAG_CHUNK_TOKENS,
+        "chunk_overlap_tokens": RAG_CHUNK_OVERLAP_TOKENS,
         "top_k": RAG_TOP_K,
         "min_score": RAG_MIN_SCORE,
     }

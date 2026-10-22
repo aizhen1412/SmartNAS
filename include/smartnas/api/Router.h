@@ -17,6 +17,9 @@ namespace smartnas
             static void handle_upload_init(WFHttpTask *task);
             static void handle_upload_chunk(WFHttpTask *task);
             static void handle_upload_merge(WFHttpTask *task);
+            static void perform_upload_init(WFHttpTask *task);
+            static void perform_upload_chunk(WFHttpTask *task);
+            static void perform_upload_merge(WFHttpTask *task);
             static void handle_download(WFHttpTask *server_task);
             static void handle_transfer_ticket(WFHttpTask *task);
             static std::string transfer_user(protocol::HttpRequest *req, const std::string &hash, const std::string &purpose);

@@ -62,8 +62,9 @@ pool.shutdown(wait=True, cancel_futures=True)
         model.encode.side_effect = lambda texts, **kw: [[1., 0.]] * len(texts)
         with patch.object(rag_store, "get_embedding_model", return_value=model), patch.object(
             rag_store, "EMBEDDING_BATCH_SIZE", 2
+        ), patch.object(rag_store, "split_token_windows", side_effect=lambda text, *args: [text]
         ), patch.object(rag_store, "wait_background") as checkpoint:
             result = rag_store.encode_texts(["a", "b", "c", "d", "e"])
         self.assertEqual(result.shape, (5, 2))
         self.assertEqual([len(call.args[0]) for call in model.encode.call_args_list], [2, 2, 1])
-        self.assertEqual(checkpoint.call_count, 3)
+        self.assertEqual(checkpoint.call_count, 4)

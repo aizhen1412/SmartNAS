@@ -1,4 +1,5 @@
         let fileListSequence = 0;
+        let fileListController = null;
         async function showFullSummary(hash) {
             try {
                 const response = await fetch(`${API_BASE}/api/file-info?${new URLSearchParams({hash})}`, {
@@ -22,32 +23,45 @@
         let fileOffset = 0;
         let fileTotal = 0;
         let fileSummaries = 0;
+        let filePageCursors = [''];
+        let fileNextCursor = '';
         let searchTimer;
         function searchFilesDebounced() {
             clearTimeout(searchTimer);
             searchTimer = setTimeout(() => fetchFileList(), 250);
         }
         function changeFilePage(delta) {
+            if (delta > 0) {
+                if (!fileNextCursor) return;
+                filePageCursors[Math.floor(fileOffset / 100) + 1] = fileNextCursor;
+            }
             fileOffset = Math.max(0, fileOffset + delta * 100);
-            fetchFileList(true);
+            return fetchFileList(true);
         }
         async function fetchFileList(keepPage = false) {
             const token = getAuthToken(); // 拿 JWT token
             if (!token) return;
-            if (!keepPage) fileOffset = 0;
+            if (!keepPage) { fileOffset = 0; filePageCursors = ['']; }
             const sequence = ++fileListSequence;
+            if (fileListController) fileListController.abort();
+            const controller = new AbortController();
+            fileListController = controller;
+            let timedOut = false;
+            const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 15000);
 
             try {
                 const response = await fetch(listUrl(), {
                     method: 'GET',
+                    signal: controller.signal,
                     headers: { 'Authorization': `Bearer ${token}` }
                 });
 
                 if (!response.ok) throw new Error("服务器拒绝访问");
 
                 const payload = await response.json();
-                if (sequence !== fileListSequence) return;
+                if (sequence !== fileListSequence || token !== getAuthToken()) return;
                 fileTotal = payload.total || 0;
+                fileNextCursor = payload.nextCursor || '';
                 fileSummaries = payload.summaries || 0;
                 window.SmartNASState.files = Array.isArray(payload) ? payload : (payload.files || []);
                 window.SmartNASState.folders = Array.isArray(payload) ? [] : (payload.folders || []);
@@ -57,11 +71,15 @@
                 document.getElementById('file-pagination').innerHTML = `
                     <button onclick="changeFilePage(-1)" ${fileOffset === 0 ? 'disabled' : ''}>上一页</button>
                     <span>第 ${Math.floor(fileOffset / 100) + 1} 页 · 共 ${fileTotal} 个文件</span>
-                    <button onclick="changeFilePage(1)" ${fileOffset + 100 >= fileTotal ? 'disabled' : ''}>下一页</button>`;
+                    <button onclick="changeFilePage(1)" ${!fileNextCursor ? 'disabled' : ''}>下一页</button>`;
             } catch (e) {
                 if (sequence !== fileListSequence) return;
+                if (controller.signal.aborted && !timedOut) return;
                 console.error("获取失败:", e);
-                document.getElementById('file-list').innerHTML = '<div class="p-8 text-center text-red-400">列表加载失败，请检查登录状态</div>';
+                document.getElementById('file-list').innerHTML = `<div class="p-8 text-center text-red-400">${timedOut ? '列表加载超时，请重试' : '列表加载失败，请检查登录状态'}</div>`;
+            } finally {
+                clearTimeout(timeout);
+                if (fileListController === controller) fileListController = null;
             }
         }
 
@@ -113,6 +131,8 @@
             params.set('dir', window.SmartNASState.currentDirectory);
             params.set('limit', '100');
             params.set('offset', String(fileOffset));
+            const cursor = filePageCursors[Math.floor(fileOffset / 100)];
+            if (cursor) params.set('cursor', cursor);
             params.set('sort', currentSortField);
             params.set('desc', currentSortDesc ? '1' : '0');
             params.set('q', document.getElementById('searchInput').value.trim());

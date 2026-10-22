@@ -119,7 +119,8 @@ namespace smartnas
 
         std::vector<smartnas::core::FolderMetadata> DatabaseManager::get_user_folders(const std::string &username, const std::string &directory)
         {
-            std::lock_guard<std::mutex> lock(mtx_);
+            auto reader = read_connection();
+            auto *db = reader.get();
             std::vector<smartnas::core::FolderMetadata> folders;
             std::string prefix = directory == "/" ? "/" : directory + "/";
             std::string upper = prefix; upper.back() = '0';
@@ -127,7 +128,7 @@ namespace smartnas
             if (!directory.empty()) sql += " AND path > ?2 COLLATE BINARY AND path < ?3 COLLATE BINARY AND instr(substr(path,length(?2)+1),'/')=0";
             sql += " ORDER BY path;";
             sqlite3_stmt *stmt;
-            if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
+            if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
             {
                 sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
                 if (!directory.empty()) {

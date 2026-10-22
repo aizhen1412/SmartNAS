@@ -105,11 +105,11 @@ namespace smartnas
             {
                 handle_runtime_config(server_task);
             }
-            else if (uri.rfind("/assets/", 0) == 0 && method == "GET")
+            else if (uri.rfind("/assets/", 0) == 0 && (method == "GET" || method == "HEAD"))
             {
                 handle_static_asset(server_task);
             }
-            else if (uri == "/vendor/hash-wasm-sha256.umd.min.js" && method == "GET")
+            else if (uri.substr(0, uri.find('?')) == "/vendor/hash-wasm-sha256.umd.min.js" && (method == "GET" || method == "HEAD"))
             {
                 handle_hash_wasm_script(server_task);
             }

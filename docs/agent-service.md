@@ -57,11 +57,11 @@ Agent 默认通过 `http://127.0.0.1:8080` 访问 Core。
 | `SMARTNAS_FILE_QA_DIRECT_CHARS` | `30000` | 全文问答与 RAG 问答切换阈值 |
 | `SMARTNAS_CACHE_DIR` | `var/cache/markdown` | Markdown 缓存目录 |
 | `SMARTNAS_VECTOR_DIR` | `var/cache/vector` | 向量、关键词与元数据 SQLite 存储目录 |
-| `SMARTNAS_EMBEDDING_MODEL` | `BAAI/bge-small-zh-v1.5` | Embedding 模型 |
+| `SMARTNAS_EMBEDDING_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | 本地多语言 Embedding 模型，384 维，默认输入上限 128 tokens |
 | `SMARTNAS_EMBEDDING_THREADS` | `2` | 本地模型 CPU 线程数 |
 | `SMARTNAS_EMBEDDING_BATCH_SIZE` | `8` | Embedding 批大小；批间可暂停后台任务 |
-| `SMARTNAS_RAG_CHUNK_CHARS` | `900` | RAG 文本块长度 |
-| `SMARTNAS_RAG_CHUNK_OVERLAP` | `120` | RAG 分块重叠长度 |
+| `SMARTNAS_RAG_CHUNK_TOKENS` | `120` | RAG 正文块 token 上限，另为特殊 token 留出空间，受模型输入上限约束 |
+| `SMARTNAS_RAG_CHUNK_OVERLAP_TOKENS` | `24` | RAG 分块重叠 token 数，最大为实际块上限减一 |
 | `SMARTNAS_RAG_TOP_K` | `6` | 默认召回数量 |
 | `SMARTNAS_RAG_MIN_SCORE` | `0.28` | 最低相似度 |
 | `SMARTNAS_RAG_CANDIDATES` | `24` | 每路候选召回及融合后的候选上限 |
@@ -128,6 +128,7 @@ data: {"type":"error","message":"错误信息"}
 - `POST /api/agent/summarize/start`：统一创建后台摘要任务，请求体为 `{"hash":"...","force":false}`，返回任务 ID；通过状态接口取得最终结果。旧同步摘要接口已移除。
 - `GET /api/agent/summarize/status/{task_id}`：查询任务。
 - `GET /api/agent/summarize/tasks`：列出当前用户任务。
+- `GET /api/agent/summarize/tasks?ids=id1,id2&compact=true`：批量查询最多 200 个指定任务，包含早于默认最近 100 条列表的任务；仍按账号校验，精简响应不包含大体积 `result`。Web 在请求完成后安排下一轮，隐藏标签页降低查询频率。
 - `POST /api/agent/summarize/cancel/{task_id}`：取消任务。
 - `POST /api/agent/summarize/retry/{task_id}`：重试失败、部分完成或取消任务，跳过已成功阶段。
 - `POST /api/agent/index/rebuild/retry/{task_id}`：只重试失败文件和必要的关键词同步，不重新生成摘要。
@@ -220,7 +221,11 @@ Web UI 在登录后会自动扫描并补齐缺失摘要；文件上传、恢复�
 
 ### 存储迁移和失败恢复
 
-首次访问向量命名空间时，将旧 `chunks.json` 和 `manifest.json` 一次性导入 `vectors.sqlite`，保留原文件；旧 `index.faiss` 不再作为检索依据。分块、向量和文件状态在同一事务提交，Markdown 缓存采用原子替换。内存 FAISS 与分块共享同一版本，数据变化后的首次检索会重建该内存快照，热查询复用快照。
+默认使用本地多语言 MiniLM，正文按 tokenizer 的原文字符偏移切块，保留原文以支持引用校验。长元数据或长问题分窗口编码，将各窗口的归一化向量求和后再次归一化，每条记录仍保存一条向量，避免仅编码开头。该聚合是工程折中，效果需用实际语料评测。
+
+索引位于 `var/cache/vector/<用户命名空间>/models/<模型与分块配置指纹>/`，正文向量、关键词和元数据索引按配置隔离。旧目录中的 BGE SQLite、JSON 和 FAISS 文件原样保留，不导入新的 MiniLM 空间。模型或分块配置改变后，登录页面会通过缺失索引检查重新排队生成正文索引，元数据向量在后台补齐；摘要和原文件继续复用。旧的按字符分块环境变量不再使用。首次模型加载需要下载权重，后续使用本地缓存。
+
+分块、向量和文件状态在同一事务提交，Markdown 缓存采用原子替换。内存 FAISS 与分块共享同一版本，数据变化后的首次检索会重建该内存快照，热查询复用快照。任务重试检查模型与分块配置指纹，配置变更后重新执行索引阶段。
 
 批量索引每 8 个文件提交一次，关键词按文件指纹增量更新。摘要任务分别记录摘要、标签、回写、向量和关键词阶段；失败返回 `partial_success` 或 `failed`，重试跳过已完成阶段。索引部分失败也可重试；仅关键词失败时不会重复生成文档向量。耗时同步接口由 FastAPI 工作线程执行，避免阻塞事件循环。
 

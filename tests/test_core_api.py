@@ -592,6 +592,139 @@ class CoreApiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/list")[0], 401)
         self.assertEqual(self.request("GET", "/api/list?limit=999", headers=auth)[0], 400)
 
+    def test_cursor_paging_handles_ties_and_rejects_wrong_scope(self):
+        owner, auth = self.auth()
+        with sqlite3.connect(self.root / 'smartnas.db') as db:
+            db.executemany('INSERT INTO files(file_hash,file_name,file_size,upload_time,owner) VALUES(?,?,?,?,?)',
+                           [(f'{i:064x}', ['same.txt', 'SAME.txt', '中文.txt'][i % 3], i % 2, 10**18, owner) for i in range(9)])
+        for field, column in [('name', 'file_name COLLATE NOCASE'), ('size', 'file_size'), ('time', 'upload_time')]:
+            for descending in (0, 1):
+                params = {'limit': 2, 'sort': field, 'desc': descending}
+                found, first_cursor = [], ''
+                for _ in range(10):
+                    status, page = self.request_json('GET', '/api/list?' + urlencode(params), headers=auth)
+                    self.assertEqual(status, 200)
+                    found.extend(f['hash'] for f in page['files'])
+                    if not page['nextCursor']:
+                        break
+                    first_cursor = first_cursor or page['nextCursor']
+                    params['cursor'] = page['nextCursor']
+                with sqlite3.connect(self.root / 'smartnas.db') as db:
+                    direction = 'DESC' if descending else 'ASC'
+                    expected = [r[0] for r in db.execute(f'SELECT file_hash FROM files ORDER BY {column} {direction},id {direction}')]
+                self.assertEqual(found, expected)
+                bad = {**params, 'cursor': first_cursor, 'desc': 1 - descending}
+                self.assertEqual(self.request('GET', '/api/list?' + urlencode(bad), headers=auth)[0], 400)
+
+    def test_count_cache_invalidates_for_external_and_api_commits(self):
+        owner, auth = self.auth()
+        file_hash = self.upload(auth, b'counted file', 'counted.txt')
+        for _ in range(8):
+            self.assertEqual(self.request_json('GET', '/api/list', headers=auth)[1]['total'], 1)
+        with sqlite3.connect(self.root / 'smartnas.db') as db:
+            db.execute('INSERT INTO files(file_hash,file_name,file_size,upload_time,owner) VALUES(?,?,?,?,?)',
+                       ('f' * 64, 'external.txt', 1, 1, owner))
+        for _ in range(8):
+            self.assertEqual(self.request_json('GET', '/api/list', headers=auth)[1]['total'], 2)
+        self.assertEqual(self.request('POST', '/api/delete?hash=' + file_hash, headers=auth)[0], 200)
+        for _ in range(8):
+            self.assertEqual(self.request_json('GET', '/api/list', headers=auth)[1]['total'], 1)
+
+    def test_trigram_search_preserves_literal_substrings_and_follows_updates(self):
+        owner, auth = self.auth()
+        with sqlite3.connect(self.root / 'smartnas.db') as db:
+            db.executemany('INSERT INTO files(file_hash,file_name,file_size,upload_time,owner,summary,tags) VALUES(?,?,?,?,?,?,?)', [
+                ('a' * 64, 'ABC_100%.txt', 1, 1, owner, '中文检索 多语言 "quoted" e\u0301 👨‍👩‍👧', '["literal"]'),
+                ('b' * 64, 'other.txt', 1, 2, owner, 'unrelated', '[]')])
+        for query in ['ABC', '100%', '_', '语', '中文检索', '多语言', '"quoted"', 'e\u0301', '👨‍👩‍👧', 'literal']:
+            with sqlite3.connect(self.root / 'smartnas.db') as db:
+                expected = {r[0] for r in db.execute('SELECT file_hash FROM files WHERE instr(lower(file_name),lower(?))>0 OR instr(lower(summary),lower(?))>0 OR instr(lower(tags),lower(?))>0', (query,) * 3)}
+            status, result = self.request_json('GET', '/api/list?' + urlencode({'q': query}), headers=auth)
+            self.assertEqual(status, 200)
+            self.assertEqual({f['hash'] for f in result['files']}, expected, query)
+        with sqlite3.connect(self.root / 'smartnas.db') as db:
+            db.execute('UPDATE files SET summary=? WHERE file_hash=?', ('newneedle', 'b' * 64))
+        self.assertEqual(self.request_json('GET', '/api/list?q=newneedle', headers=auth)[1]['total'], 1)
+        with sqlite3.connect(self.root / 'smartnas.db') as db:
+            db.execute('DELETE FROM files WHERE file_hash=?', ('b' * 64,))
+        self.assertEqual(self.request_json('GET', '/api/list?q=newneedle', headers=auth)[1]['total'], 0)
+
+    def test_static_etags_revalidate_and_change_with_content(self):
+        web = self.root / 'web'
+        (web / 'js').mkdir(parents=True)
+        asset = web / 'js' / 'state.js'
+        asset.write_text('first-version')
+        config = json.loads(self.config_path.read_text())
+        config['web_dir'] = str(web)
+        self.config_path.write_text(json.dumps(config))
+        self.restart_core()
+        with urlopen(self.base_url + '/assets/js/state.js') as response:
+            etag = response.headers['ETag']
+            self.assertEqual(response.read(), b'first-version')
+        request = Request(self.base_url + '/assets/js/state.js', headers={'If-None-Match': '"other", W/' + etag})
+        with self.assertRaises(HTTPError) as cached:
+            urlopen(request)
+        self.assertEqual(cached.exception.code, 304)
+        self.assertEqual(cached.exception.read(), b'')
+        versioned = self.base_url + '/assets/js/state.js?v=' + etag.strip('"')
+        with urlopen(versioned) as response:
+            self.assertIn('immutable', response.headers['Cache-Control'])
+        asset.write_text('other-version')  # Same byte length; ctime/mtime must invalidate it.
+        with urlopen(request) as response:
+            self.assertNotEqual(response.headers['ETag'], etag)
+            self.assertEqual(response.read(), b'other-version')
+        with urlopen(Request(self.base_url + '/assets/js/state.js', method='HEAD')) as response:
+            self.assertEqual(response.headers['Content-Length'], str(asset.stat().st_size))
+            self.assertEqual(response.read(), b'')
+
+    def enable_sync_fault(self, mode):
+        library = self.root / 'upload_sync_fault.so'
+        source = Path(__file__).with_name('upload_sync_fault.cpp')
+        subprocess.run(['c++', '-shared', '-fPIC', str(source), '-o', str(library), '-ldl'], check=True, capture_output=True)
+        self.env = {**self.env, 'LD_PRELOAD': str(library), 'SMARTNAS_TEST_SYNC_MODE': mode,
+                    'SMARTNAS_TEST_SYNC_TRACE': str(self.root / 'sync.trace')}
+        self.restart_core()
+
+    def test_failed_data_sync_is_not_acknowledged_and_retry_recovers(self):
+        _, auth = self.auth()
+        self.enable_sync_fault('fail-data')
+        data = b'durable content'
+        digest = hashlib.sha256(data).hexdigest()
+        path = '/api/upload/init?' + urlencode({'hash': digest, 'size': len(data), 'chunkSize': len(data), 'total': 1})
+        self.assertEqual(self.request('GET', path, headers=auth)[0], 200)
+        chunk_headers = {**auth, 'File-Hash': digest, 'Chunk-Index': '0'}
+        self.assertEqual(self.request('POST', '/api/upload/chunk', data, chunk_headers)[0], 500)
+        self.assertEqual(self.request_json('GET', path, headers=auth)[1]['missing'], [0])
+        self.assertEqual(self.request('POST', '/api/upload/chunk', data, chunk_headers)[0], 200)
+        self.restart_core()
+        self.assertEqual(self.request_json('GET', path, headers=auth)[1]['missing'], [])
+
+    def test_slow_disk_queue_is_bounded_and_does_not_block_ping(self):
+        _, auth = self.auth()
+        self.enable_sync_fault('slow')
+        total = 40
+        digest = hashlib.sha256(b'x' * total).hexdigest()
+        path = '/api/upload/init?' + urlencode({'hash': digest, 'size': total, 'chunkSize': 1, 'total': total})
+        self.assertEqual(self.request('GET', path, headers=auth)[0], 200)
+        def write(index):
+            return index, self.request('POST', '/api/upload/chunk', b'x', {**auth, 'File-Hash': digest, 'Chunk-Index': str(index)})[0]
+        with ThreadPoolExecutor(max_workers=40) as pool:
+            futures = [pool.submit(write, i) for i in range(total)]
+            time.sleep(.08)
+            started = time.perf_counter()
+            self.assertEqual(self.request('GET', '/ping')[0], 200)
+            self.assertLess(time.perf_counter() - started, .75)
+            results = [future.result(timeout=5) for future in futures]
+        self.assertTrue(any(status == 503 for _, status in results))
+        self.assertTrue(any(status == 200 for _, status in results))
+        self.assertTrue(all(status in (200, 503) for _, status in results))
+        acknowledged = {i for i, status in results if status == 200}
+        self.restart_core()
+        missing = set(self.request_json('GET', path, headers=auth)[1]['missing'])
+        self.assertEqual(missing, set(range(total)) - acknowledged)
+        trace = (self.root / 'sync.trace').read_text()
+        self.assertLess(len(trace), 3 * len(acknowledged))
+
     def test_concurrent_merge_idempotent_and_resumable(self):
         _, auth = self.auth()
         content = uuid.uuid4().hex.encode()

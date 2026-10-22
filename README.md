@@ -87,6 +87,9 @@ SmartNAS/
 
 - 上传默认 8 MiB 分片、4 并发；前端单文件上传，哈希在 Worker 中增量计算，不将整个大文件读入页面内存。单次初始化/分片请求超时为 120 秒，合并请求为 15 分钟，覆盖读取响应体阶段。超时、瞬时网络错误和 429/5xx 最多尝试三次，每次使用独立取消信号；认证/参数错误和主动取消不重试。取消保留已传分片，重选同一文件恢复；取消客户端请求不保证终止已开始的服务端合并。
 - 分片通过 `pwrite` 写入单个 `.uploads/<会话ID>/data.part`，不同偏移可并发写入；数据同步后才持久化完成标记。提交完整读取临时文件进行 SHA-256 校验，经硬链接和原子重命名发布，不再把所有分片复制成第二份完整文件。元数据成功入库后才移除临时链接；发布后的文件禁止再通过分片覆盖。目录存在性检查与元数据插入在同一 SQL 语句中完成，目录失效返回 409，可换目录重试。仅支持一个 Core 进程管理同一数据目录。
+- 上传使用独立的分片和初始化/校验工作池，每池 4 个线程、最多 16 个在途请求；满载返回 503，由客户端退避重试。并发分片以约 1 ms 窗口合并数据和完成标记刷盘，仍在两者持久化后才确认成功；覆盖已确认分片前先同步失效标记，保留恢复顺序。
+- 元数据采用一个串行写连接和 4 个只读连接。文件列表支持 `nextCursor`/`cursor` 游标分页，保留 `offset` 接口兼容；相同排序值用记录 ID 稳定排序，变更筛选条件需重置游标。按连接缓存计数并用 SQLite `data_version` 在提交变更后失效。支持 FTS5 trigram 时加速至少 3 个字符的子串搜索，最后仍以原子串条件校验；短词或缺少该扩展时回退原查询。
+- 前端取消过期列表请求，任务每批最多查询 200 项精简状态，上一轮结束后再安排下一轮；隐藏标签页降低轮询频率。静态资源使用内存缓存与 ETag/304，内容摘要版本 URL 才使用长期 immutable 缓存，普通 URL 更新后重新校验。
 - 秒传同时检查数据库归属、物理文件存在性和大小；文件丢失或大小异常时允许重新上传，经 SHA-256 校验后恢复本体，不新增重复记录、不改变原文件名、目录、摘要和标签。已有摘要时网页不自动重新生成；批量脚本仍可显式 `--force-summary`。秒传不逐次完整计算磁盘文件哈希，同大小内容损坏不在本次快速检查范围内。
 - Core 重启后需重新初始化上传，新格式可从持久化完成标记恢复；改变分片大小会重建未发布的上传。旧版未完成分片不会导入新格式，升级后需重选文件重新上传。启动和后续上传初始化触发过期扫描（间隔至少 10 分钟）：只清理超过 7 天未活动的已识别上传临时数据及旧版临时分片，跳过正在处理的会话、未知文件和符号链接；不会删除最终 `.bin` 文件。无上传且不重启时不会定时唤醒磁盘清理。
 - 文件系统与 SQLite 不是跨系统事务：中断仍可能留下已发布但尚未入库的 `.bin` 文件，重传可修复；没有自动最终孤儿文件回收或断电零丢失保证。单文件方案减少一次完整写入，但仍保留一次完整校验读取，实际吞吐需在 NAS 上实测。
@@ -101,10 +104,11 @@ cmake --build build -j 2
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_core_api.py build/bin/SmartNAS
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_agent*.py'
 node tests/test_web_transfer.cjs
+node tests/test_web_performance.cjs
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/benchmark_core.py --size-mib 32 --files 10000 --concurrency 4
 ```
 
-Core 回归和基准启动隔离服务，数据库、合成文件都在临时目录，结束后关闭服务并清理，不访问现有 NAS 数据。基准报告上传速度、合并耗时、带完整性校验的下载速度、目录 P95、响应大小和采样 Core RSS。它测的是本机回环与热缓存，不是局域网带宽、真实机械盘持续吞吐或浏览器峰值内存；真实 NAS 仍需在目标硬件上分开测冷/热缓存、不同分片/并发、AI 开启/暂停。脚本客户端将测试文件保存在内存，默认 32 MiB，不适合直接作为超大文件压测器。
+Core 回归和基准启动隔离服务，数据库、合成文件都在临时目录，结束后关闭服务并清理，不访问现有 NAS 数据。基准报告上传速度、合并耗时、带完整性校验的下载速度、目录 P95、深分页 OFFSET/游标对照、子串搜索 P95、响应大小和采样 Core RSS。它测的是本机回环与热缓存，不是局域网带宽、真实机械盘持续吞吐或浏览器峰值内存；真实 NAS 仍需在目标硬件上分开测冷/热缓存、不同分片/并发、AI 开启/暂停。脚本客户端将测试文件保存在内存，默认 32 MiB，不适合直接作为超大文件压测器。
 
 ### C++ 核心服务
 
@@ -160,6 +164,10 @@ unset SMARTNAS_OWNER_PASSWORD
 - Web / Core API: `http://127.0.0.1:8080`
 - Agent API: `http://127.0.0.1:8081`
 
+本地向量模型默认使用 `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`（384 维）。正文按 120 tokens 切块、重叠 24 tokens，并预留模型特殊 token 的空间；长元数据分窗口编码后聚合为一条向量。首次使用下载模型，之后使用本地缓存。
+
+模型和分块配置各自对应独立索引目录，旧 BGE 索引保留。升级后刷新并登录页面，会自动检查和补齐新正文索引；原文件与已有摘要继续复用。元数据向量后台补齐，完成前文件名与关键词检索仍可使用。
+
 可以通过环境变量覆盖：
 
 ```bash
@@ -173,9 +181,9 @@ export SMARTNAS_MAX_MARKDOWN_CHARS=12000
 export SMARTNAS_SUMMARY_CHUNK_CHARS=7000
 export SMARTNAS_CACHE_DIR=var/cache/markdown
 export SMARTNAS_VECTOR_DIR=var/cache/vector
-export SMARTNAS_EMBEDDING_MODEL=BAAI/bge-small-zh-v1.5
-export SMARTNAS_RAG_CHUNK_CHARS=900
-export SMARTNAS_RAG_CHUNK_OVERLAP=120
+export SMARTNAS_EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+export SMARTNAS_RAG_CHUNK_TOKENS=120
+export SMARTNAS_RAG_CHUNK_OVERLAP_TOKENS=24
 export SMARTNAS_RAG_TOP_K=6
 export SMARTNAS_RAG_MIN_SCORE=0.28
 export SMARTNAS_FILE_QA_DIRECT_CHARS=30000
