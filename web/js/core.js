@@ -12,7 +12,7 @@
         const APP_PROTOCOL = window.location.protocol === 'https:' ? 'https:' : 'http:';
         const APP_HOST = window.location.hostname || 'localhost';
         const API_BASE = window.location.origin;
-        let AGENT_BASE = `${APP_PROTOCOL}//${APP_HOST}:8081`;
+        let AGENT_BASE = API_BASE;
         const runtimeConfig = window.SmartNASState.runtimeConfig;
 
         async function loadRuntimeConfig() {
@@ -20,7 +20,8 @@
                 const response = await fetch(`${API_BASE}/api/config`);
                 if (!response.ok) return;
                 const config = await response.json();
-                AGENT_BASE = `${APP_PROTOCOL}//${APP_HOST}:${config.agentPort || 8081}`;
+                if (response.headers.get('X-SmartNAS-Agent') === 'same-origin') AGENT_BASE = API_BASE;
+                else if (config.agentPort) AGENT_BASE = `${APP_PROTOCOL}//${APP_HOST}:${config.agentPort}`;
                 runtimeConfig.uploadChunkSize = config.uploadChunkSize || runtimeConfig.uploadChunkSize;
                 runtimeConfig.uploadConcurrency = config.uploadConcurrency || runtimeConfig.uploadConcurrency;
                 runtimeConfig.webCryptoLimit = config.webCryptoLimit || runtimeConfig.webCryptoLimit;
@@ -42,8 +43,6 @@
         // --- 核心逻辑：UI 更新 ---
         let summaryTasksByHash = {};
         let summaryPollTimer = null;
-        let pendingAskFileHash = '';
-        let pendingMoveFileHash = '';
         let pendingMoveFolderPath = '';
         let pendingRename = null;
 
@@ -55,14 +54,13 @@
 
             if (user && token) {
                 userInfoDiv.innerHTML = `
-                    <div class="flex items-center gap-3">
-                        <div class="w-10 h-10 bg-gradient-to-br from-slate-800 to-slate-500 rounded-full flex items-center justify-center text-white font-bold shadow-sm">
-                            ${escapeHtml(user[0].toUpperCase())}
-                        </div>
-                        <span class="hidden md:inline text-gray-800 font-bold">${escapeHtml(user)}</span>
-                        <button onclick="logout()" class="icon-btn" title="注销"><i class="fas fa-chevron-down"></i></button>
-                    </div>
-                `;
+                    <div class="user-account" title="${escapeHtml(user)}">
+                        <span class="avatar">${escapeHtml(user[0].toUpperCase())}</span>
+                        <span class="account-name">${escapeHtml(user)}</span>
+                        <button onclick="logout()" class="icon-btn" title="注销"><i class="fas fa-arrow-right-from-bracket"></i></button>
+                    </div>`;
+                refreshUsage();
+                syncResourcePage();
                 fetchFileList(); // 登录状态下加载文件
                 loadSummaryTasks();
                 ensureMissingSummaries();
@@ -71,7 +69,7 @@
                 userInfoDiv.innerHTML = `
                     <button onclick="openModal('loginModal')" class="ghost-btn h-10 px-4 text-sm font-bold">登录</button>
                 `;
-                document.getElementById('file-list').innerHTML = '<div class="p-8 text-center text-gray-400">请先登录以查看文件</div>';
+                document.getElementById('file-list').innerHTML = '<div class="empty"><i class="fas fa-lock"></i><button class="primary-btn" onclick="openModal(&quot;loginModal&quot;)">登录查看我的文件</button></div>';
             }
         }
 
@@ -96,7 +94,7 @@
             if (!input || !sendButton) return;
 
             input.disabled = !isAuthed;
-            input.placeholder = isAuthed ? '输入问题...' : '请先登录后使用 AI 助手';
+            input.placeholder = isAuthed ? '想找什么？问问云吞' : '登录后使用云吞';
             sendButton.disabled = !isAuthed;
             sendButton.classList.toggle('cursor-not-allowed', !isAuthed);
             sendButton.classList.toggle('opacity-50', !isAuthed);
@@ -121,7 +119,6 @@
                     const data = await response.json();
                     localStorage.setItem('token', data.token); // 保存 JWT token
                     closeModal('loginModal');
-                    showToast("登录成功");
                     checkAuth(); // 立即更新 UI
                 } else {
                     showToast("登录失败，请检查用户名或密码", true);

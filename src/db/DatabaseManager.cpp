@@ -103,6 +103,59 @@ namespace smartnas
                 if (migErr)
                     sqlite3_free(migErr);
             }
+            // File and folder changes are logged in the same transaction as the change.
+            const char *activity_schema = R"SQL(
+CREATE TABLE IF NOT EXISTS folder_bin (
+    owner TEXT NOT NULL, batch INTEGER NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL,
+    created_time INTEGER NOT NULL, PRIMARY KEY(owner,batch,path)
+);
+-- Restoring a single file must also make its original path navigable.
+CREATE TRIGGER IF NOT EXISTS restore_file_path AFTER UPDATE OF deleted ON files
+WHEN OLD.deleted=1 AND NEW.deleted=0 AND NEW.directory<>'/' BEGIN
+    INSERT OR IGNORE INTO folders(owner,path,created_time)
+    WITH RECURSIVE dirs(path,rest) AS (
+        SELECT '', substr(NEW.directory,2)||'/'
+        UNION ALL SELECT path||'/'||substr(rest,1,instr(rest,'/')-1), substr(rest,instr(rest,'/')+1)
+        FROM dirs WHERE rest<>''
+    ) SELECT NEW.owner,path,OLD.deleted_time FROM dirs WHERE path<>'';
+END;
+CREATE TABLE IF NOT EXISTS drive_activity(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, kind TEXT NOT NULL,
+    path TEXT NOT NULL, destination TEXT NOT NULL DEFAULT '',
+    occurred TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS activity_by_owner ON drive_activity(owner,id DESC);
+CREATE TRIGGER IF NOT EXISTS drive_upload AFTER INSERT ON files WHEN NEW.owner IS NOT NULL BEGIN
+    INSERT INTO drive_activity(owner,kind,path) VALUES(NEW.owner,'upload',rtrim(coalesce(NEW.directory,'/'),'/')||'/'||coalesce(NEW.file_name,''));
+END;
+CREATE TRIGGER IF NOT EXISTS drive_change AFTER UPDATE OF file_name,directory,deleted ON files
+WHEN NEW.owner IS NOT NULL AND (OLD.file_name<>NEW.file_name OR OLD.directory<>NEW.directory OR OLD.deleted<>NEW.deleted) BEGIN
+    INSERT INTO drive_activity(owner,kind,path,destination) VALUES(NEW.owner,
+        CASE WHEN OLD.deleted<>NEW.deleted THEN CASE WHEN NEW.deleted THEN 'trash' ELSE 'restore' END
+             WHEN OLD.directory<>NEW.directory THEN 'move' ELSE 'rename' END,
+        rtrim(coalesce(OLD.directory,'/'),'/')||'/'||coalesce(OLD.file_name,''),
+        CASE WHEN OLD.deleted=NEW.deleted THEN rtrim(coalesce(NEW.directory,'/'),'/')||'/'||coalesce(NEW.file_name,'') ELSE '' END);
+END;
+CREATE TRIGGER IF NOT EXISTS drive_purge AFTER DELETE ON files WHEN OLD.owner IS NOT NULL BEGIN
+    INSERT INTO drive_activity(owner,kind,path) VALUES(OLD.owner,'purge',rtrim(coalesce(OLD.directory,'/'),'/')||'/'||coalesce(OLD.file_name,''));
+END;
+CREATE TRIGGER IF NOT EXISTS drive_mkdir AFTER INSERT ON folders WHEN NEW.path<>'/' BEGIN
+    INSERT INTO drive_activity(owner,kind,path) VALUES(NEW.owner,'mkdir',NEW.path);
+END;
+CREATE TRIGGER IF NOT EXISTS drive_rmdir AFTER DELETE ON folders BEGIN
+    INSERT INTO drive_activity(owner,kind,path) VALUES(OLD.owner,'rmdir',OLD.path);
+END;
+CREATE TRIGGER IF NOT EXISTS drive_folder_change AFTER UPDATE OF path ON folders WHEN OLD.path<>NEW.path BEGIN
+    INSERT INTO drive_activity(owner,kind,path,destination) VALUES(NEW.owner,'folder_change',OLD.path,NEW.path);
+END;
+CREATE TRIGGER IF NOT EXISTS drive_trim AFTER INSERT ON drive_activity WHEN NEW.id % 100=0 BEGIN
+    DELETE FROM drive_activity WHERE owner=NEW.owner AND id <= (
+        SELECT id FROM drive_activity WHERE owner=NEW.owner ORDER BY id DESC LIMIT 1 OFFSET 20000
+    );
+END;
+)SQL";
+            if (sqlite3_exec(db_, activity_schema, nullptr, nullptr, nullptr) != SQLITE_OK)
+                return false;
             for (auto &reader : readers_) {
                 if (sqlite3_open_v2(db_path.c_str(), &reader.db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK)
                     return false;

@@ -6,15 +6,26 @@ cd "$ROOT_DIR"
 
 export SMARTNAS_CONFIG="${SMARTNAS_CONFIG:-$ROOT_DIR/config/config.json}"
 mapfile -t CONFIG_VALUES < <(
-    python3 -c 'import json,os; c=json.load(open(os.environ["SMARTNAS_CONFIG"])); [print(c[k]) for k in ("core_port","agent_port","deepseek_api_base","deepseek_model","data_dir","database_path","deepseek_api_key")]'
+    python3 - <<'PYCONFIG'
+import json, os
+with open(os.environ["SMARTNAS_CONFIG"]) as config:
+    c = json.load(config)
+provider = c.get("llm_provider", "deepseek")
+prefix = "qwen" if provider == "qwen-local" else "deepseek"
+for key in ("core_port", "agent_port", prefix+"_api_base", prefix+"_model", "data_dir", "database_path"):
+    print(c[key])
+print(provider)
+print("configured" if c.get("deepseek_api_key") else "missing")
+PYCONFIG
 )
 CORE_PORT="${CONFIG_VALUES[0]}"
 AGENT_PORT="${CONFIG_VALUES[1]}"
-DEEPSEEK_API="${CONFIG_VALUES[2]}"
-DEEPSEEK_MODEL="${CONFIG_VALUES[3]}"
+LLM_API="${CONFIG_VALUES[2]}"
+LLM_MODEL="${CONFIG_VALUES[3]}"
 DATA_DIR="${CONFIG_VALUES[4]}"
 DATABASE_PATH="${CONFIG_VALUES[5]}"
-CONFIG_DEEPSEEK_KEY="${CONFIG_VALUES[6]}"
+LLM_PROVIDER="${CONFIG_VALUES[6]}"
+KEY_STATUS="${CONFIG_VALUES[7]}"
 [[ "$DATA_DIR" = /* ]] || DATA_DIR="$ROOT_DIR/$DATA_DIR"
 [[ "$DATABASE_PATH" = /* ]] || DATABASE_PATH="$ROOT_DIR/$DATABASE_PATH"
 
@@ -63,13 +74,12 @@ fi
 
 echo "SmartNAS Core:  http://127.0.0.1:$CORE_PORT"
 echo "SmartNAS Agent: http://127.0.0.1:$AGENT_PORT"
-echo "LLM provider:   DeepSeek"
-echo "DeepSeek API:   $DEEPSEEK_API"
-echo "DeepSeek model: $DEEPSEEK_MODEL"
-if [[ -n "${SMARTNAS_DEEPSEEK_API_KEY:-${DEEPSEEK_API_KEY:-$CONFIG_DEEPSEEK_KEY}}" ]]; then
-    echo "DeepSeek key:   configured"
-else
-    echo "DeepSeek key:   missing (set SMARTNAS_DEEPSEEK_API_KEY or DEEPSEEK_API_KEY)"
+echo "LLM provider:   $LLM_PROVIDER"
+echo "LLM API:        $LLM_API"
+echo "LLM model:      $LLM_MODEL"
+if [[ "$LLM_PROVIDER" == deepseek ]]; then
+    if [[ -n "${SMARTNAS_DEEPSEEK_API_KEY:-${DEEPSEEK_API_KEY:-}}" ]]; then KEY_STATUS=configured; fi
+    echo "DeepSeek key:   $KEY_STATUS"
 fi
 echo "Press Ctrl+C to stop both services."
 

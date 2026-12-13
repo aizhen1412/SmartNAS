@@ -96,7 +96,7 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
                 service, "persist_summary_task"
             ) as persist:
                 async with service.lifespan(service.app):
-                    service.set_background_paused("alice", True)
+                    self.assertFalse(service.background_stopping())
                 executor.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
                 self.assertEqual(task["status"], "cancelled")
                 persist.assert_called_once_with(task)
@@ -218,17 +218,12 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
                 service.summarize_tasks_endpoint('Bearer test', ids=','.join(str(i) for i in range(201)), compact=True)
             self.assertEqual(error.exception.status_code, 400)
 
-    async def test_background_control_is_user_scoped(self):
+    async def test_background_is_always_on(self):
         service = self.service
-        try:
-            with patch.object(service, "get_user_identity", return_value="alice"):
-                result = await service.background_control_endpoint(
-                    service.BackgroundControlRequest(paused=True), "Bearer alice")
-                self.assertEqual(result, {"paused": True})
-            with patch.object(service, "get_user_identity", return_value="bob"):
-                self.assertEqual(await service.background_status_endpoint("Bearer bob"), {"paused": False})
-        finally:
-            service.set_background_paused("alice", False)
+        with patch.object(service, "get_user_identity", return_value="alice"):
+            self.assertEqual(await service.background_status_endpoint("Bearer alice"), {"paused": False})
+        self.assertFalse(any(route.path == "/api/agent/background" and "POST" in route.methods
+                             for route in service.app.routes))
 
     async def test_short_file_qa_verifies_fulltext(self):
         service = self.service

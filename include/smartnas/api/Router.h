@@ -45,11 +45,13 @@ namespace smartnas
             static void handle_update_file_tags(WFHttpTask *task);
             static void handle_rename_file(WFHttpTask *task);
             static void handle_move_file(WFHttpTask *task);
+            static void handle_folder_trash(WFHttpTask *task);
             static void handle_folders(WFHttpTask *task);
             static void handle_create_folder(WFHttpTask *task);
             static void handle_rename_folder(WFHttpTask *task);
             static void handle_move_folder(WFHttpTask *task);
             static void handle_delete_folder(WFHttpTask *task);
+            static void handle_activity(WFHttpTask *task);
             static void handle_stats(WFHttpTask *task);
         };
 

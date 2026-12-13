@@ -43,6 +43,16 @@ namespace smartnas
                 return;
             }
 
+            const std::string uri = req->get_request_uri();
+            const auto snapshot = get_query_value(uri, "ifUploaded");
+            if (!snapshot.empty())
+            {
+                if (db::DatabaseManager::get_instance().apply_confirmed_action(username, hash, snapshot,
+                    get_query_value(uri, "ifName"), get_query_value(uri, "ifDir"), ""))
+                    send_json(resp, R"({"status":"success"})");
+                else send_json_error(resp, "File or destination changed", "409");
+                return;
+            }
             auto &db = smartnas::db::DatabaseManager::get_instance();
             if (db.soft_delete_file_metadata(hash, username))
             {
@@ -170,6 +180,16 @@ namespace smartnas
             if (hash.empty())
             {
                 send_json_error(resp, "Missing hash parameter", "400");
+                return;
+            }
+            const std::string uri = req->get_request_uri();
+            const auto snapshot = get_query_value(uri, "ifUploaded");
+            if (!snapshot.empty())
+            {
+                if (db::DatabaseManager::get_instance().apply_confirmed_action(username, hash, snapshot,
+                    get_query_value(uri, "ifName"), get_query_value(uri, "ifDir"), directory))
+                    send_json(resp, R"({"status":"success"})");
+                else send_json_error(resp, "File or destination changed", "409");
                 return;
             }
             db::DatabaseManager::get_instance().create_folder(username, directory);

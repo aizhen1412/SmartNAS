@@ -62,6 +62,26 @@ class AgentModuleTests(unittest.TestCase):
             chunks = list(llm_client.stream_chat_completion([{"role": "user", "content": "hi"}]))
         self.assertEqual(chunks, ["你好", "世界"])
 
+    def test_local_qwen_stream_is_utf8_and_ignores_cloud_credentials(self):
+        with patch.object(llm_client, "LLM_PROVIDER", "qwen-local"), patch.object(
+            llm_client, "LLM_API_BASE", "http://127.0.0.1:62187/v1"
+        ), patch.object(llm_client, "LLM_MODEL", "Qwen4-35B-A3B"), patch.object(
+            llm_client, "DEEPSEEK_API_KEY", "must-not-be-forwarded"
+        ), patch.object(llm_client.requests, "Session") as factory:
+            session = factory.return_value.__enter__.return_value
+            response = FakeStreamResponse()
+            session.post.return_value = response
+            chunks = list(llm_client.stream_chat_completion([{"role": "user", "content": "你好"}]))
+            self.assertEqual(chunks, ["你好", "世界"])
+            self.assertEqual(response.encoding, "utf-8")
+            self.assertFalse(session.trust_env)
+            args, kwargs = session.post.call_args
+            self.assertEqual(args[0], "http://127.0.0.1:62187/v1/chat/completions")
+            self.assertFalse(kwargs["allow_redirects"])
+            self.assertNotIn("Authorization", kwargs.get("headers", {}))
+            self.assertEqual(kwargs["json"]["model"], "Qwen4-35B-A3B")
+            self.assertFalse(kwargs["json"]["chat_template_kwargs"]["enable_thinking"])
+
     def test_rank_chunk_results_orders_by_score(self):
         results = [
             {"hash": "a", "filename": "a.txt", "chunk_index": 0, "score": 0.3},

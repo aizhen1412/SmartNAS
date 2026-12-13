@@ -572,6 +572,80 @@ class CoreApiIntegrationTests(unittest.TestCase):
         self.assertTrue(empty_path.is_file())
         self.assertEqual(empty_path.stat().st_size, 0)
 
+    def test_tree_confirmation_restore_and_literal_prefix(self):
+        _, auth = self.auth()
+        root = '/相册_%'
+        path = '/api/folders/trash?' + urlencode({'path':root})
+        self.assertEqual(self.request('GET', path)[0], 401)
+        self.assertEqual(self.request('GET','/api/folders/trash?path=/',headers=auth)[0],400)
+        self.request('POST','/api/folders?'+urlencode({'path':root}),headers=auth)
+        self.upload(auth,b'one','a.jpg',root+'/内层')
+        self.upload(auth,b'outside','b.jpg',root+'2')
+        _, plan = self.request_json('GET',path,headers=auth)
+        self.assertEqual((plan['folders'],plan['files']),(2,1))
+        self.upload(auth,b'two','c.jpg',root)
+        self.assertEqual(self.request('POST',path+'&version='+plan['version'],headers=auth)[0],409)
+        self.assertEqual(len(self.request_json('GET','/api/v1/files/all',headers=auth)[1]['files']),3)
+        _, plan = self.request_json('GET',path,headers=auth)
+        self.assertEqual(self.request('POST',path+'&version='+plan['version'],headers=auth)[0],200)
+        _, listing = self.request_json('GET','/api/list?deleted=1',headers=auth)
+        self.assertEqual(listing['total'],2)
+        self.assertEqual(listing['folders'][0]['name'],root)
+        self.assertEqual(len(self.request_json('GET','/api/v1/files/all',headers=auth)[1]['files']),1)
+        url = '/api/folders/restore?batch='+listing['folders'][0]['batch']
+        self.assertEqual(self.request('POST',url,headers=auth)[0],200)
+        self.assertEqual(self.request('POST',url,headers=auth)[0],409)
+        _, files = self.request_json('GET','/api/v1/files/all',headers=auth)
+        self.assertEqual({f['directory'] for f in files['files']},{root,root+'/内层',root+'2'})
+
+    def test_single_file_restore_recreates_deleted_parents(self):
+        _, auth = self.auth()
+        self.request('POST','/api/folders?path=/test',headers=auth)
+        key = self.upload(auth,b'inner','test.txt','/test/sub')
+        url = '/api/folders/trash?path=/test'
+        _, plan = self.request_json('GET',url,headers=auth)
+        self.assertEqual(self.request('POST',url+'&version='+plan['version'],headers=auth)[0],200)
+        self.assertEqual(self.request('POST','/api/restore?hash='+key,headers=auth)[0],200)
+        _, folders = self.request_json('GET','/api/folders',headers=auth)
+        self.assertEqual({f['path'] for f in folders},{'/test','/test/sub'})
+
+    def test_drive_activity_and_snapshot_actions(self):
+        _, auth = self.auth()
+        path = "/api/v1/activity"
+        self.assertEqual(self.request("GET", path)[0], 401)
+        key = self.upload(auth, b"hello", name="a b.txt")
+        self.request("POST", "/api/folders?path=/docs", headers=auth)
+        _, listing = self.request_json("GET", "/api/v1/files/all", headers=auth)
+        f = listing["files"][0]
+        params = dict(hash=key, ifUploaded=f["uploadTime"], ifName=f["name"], ifDir="/", dir="/docs")
+        self.assertEqual(self.request("POST", "/api/move?" + urlencode(params), headers=auth)[0], 200)
+        self.assertEqual(self.request("POST", "/api/delete?" + urlencode(params), headers=auth)[0], 409)
+        params["ifDir"] = "/docs"
+        self.assertEqual(self.request("POST", "/api/delete?" + urlencode(params), headers=auth)[0], 200)
+        self.assertEqual(self.request("POST", "/api/restore?hash=" + key, headers=auth)[0], 200)
+        with sqlite3.connect(self.root / "smartnas.db") as db:
+            db.execute("INSERT INTO drive_activity(owner,kind,path) VALUES ('other','trash','/other')")
+        _, rows = self.request_json("GET", path, headers=auth)
+        self.assertEqual([e["kind"] for e in rows["events"]], ["restore","trash","move","mkdir","upload"])
+        _, rows = self.request_json("GET", path+"?kind=move&q=docs", headers=auth)
+        self.assertEqual(rows["events"][0]["destination"], "/docs/a b.txt")
+        self.assertNotIn(key, json.dumps(rows))
+
+    def test_kind_filter_scopes_counts_and_cursors(self):
+        _, auth = self.auth()
+        for name in ["a.JPG", "b.png", "c.pdf", "d.mp4", "e.zip"]:
+            self.upload(auth, name.encode(), name)
+        for kind, count in [("photo", 2), ("video", 1), ("doc", 1), ("other", 1)]:
+            _, page = self.request_json("GET", "/api/list?kind=" + kind, headers=auth)
+            self.assertEqual(page["total"], count)
+            self.assertEqual(len(page["files"]), count)
+        _, page = self.request_json("GET", "/api/list?kind=photo&limit=1", headers=auth)
+        cursor = urlencode({"cursor": page["nextCursor"]})
+        self.assertTrue(page["nextCursor"])
+        for kind, expected in [("photo", 200), ("video", 400), ("invalid", 400)]:
+            url = f"/api/list?kind={kind}&limit=1&{cursor}"
+            self.assertEqual(self.request("GET", url, headers=auth)[0], expected)
+
     def test_pagination_search_summary_and_auth(self):
         user, auth = self.auth()
         for name in ["c.txt", "a.txt", "b.txt"]:

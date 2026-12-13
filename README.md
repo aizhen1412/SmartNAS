@@ -1,6 +1,6 @@
 # SmartNAS
 
-SmartNAS 是一个面向个人 NAS / 家庭服务器的智能网盘实验项目。核心服务使用 C++ 实现文件管理和 HTTP API，Agent 服务使用 Python 接入 DeepSeek API 与 MarkItDown，为网盘文件提供摘要、Markdown 转换和文件问答能力。
+SmartNAS 是一个面向个人 NAS / 家庭服务器的智能网盘实验项目。核心服务使用 C++ 实现文件管理和 HTTP API，Agent 服务使用 Python 接入本地千问或 DeepSeek API，并通过 MarkItDown 解析文件，为网盘文件提供摘要、Markdown 转换和文件问答能力。
 
 项目当前目标不是做一个复杂的企业网盘，而是先把“个人文件存储 + 局域网访问 + AI 理解文件内容”跑通，并逐步补齐安全、检索和自动化能力。
 
@@ -52,7 +52,7 @@ SmartNAS 是一个面向个人 NAS / 家庭服务器的智能网盘实验项目�
 - 摘要任务持久化、按用户隔离，并支持去重、取消和重试。
 - 用户操作和完整 Agent 结果写入轮转 JSONL 审计日志。
 - Agent 统一检索问答，SSE 在来源核查完成后返回答案。
-- 通过 DeepSeek API 生成聊天、摘要和问答内容。
+- 通过本地千问或 DeepSeek API 生成聊天、摘要和问答内容。
 
 ## 目录结构
 
@@ -93,9 +93,9 @@ SmartNAS/
 - 秒传同时检查数据库归属、物理文件存在性和大小；文件丢失或大小异常时允许重新上传，经 SHA-256 校验后恢复本体，不新增重复记录、不改变原文件名、目录、摘要和标签。已有摘要时网页不自动重新生成；批量脚本仍可显式 `--force-summary`。秒传不逐次完整计算磁盘文件哈希，同大小内容损坏不在本次快速检查范围内。
 - Core 重启后需重新初始化上传，新格式可从持久化完成标记恢复；改变分片大小会重建未发布的上传。旧版未完成分片不会导入新格式，升级后需重选文件重新上传。启动和后续上传初始化触发过期扫描（间隔至少 10 分钟）：只清理超过 7 天未活动的已识别上传临时数据及旧版临时分片，跳过正在处理的会话、未知文件和符号链接；不会删除最终 `.bin` 文件。无上传且不重启时不会定时唤醒磁盘清理。
 - 文件系统与 SQLite 不是跨系统事务：中断仍可能留下已发布但尚未入库的 `.bin` 文件，重传可修复；没有自动最终孤儿文件回收或断电零丢失保证。单文件方案减少一次完整写入，但仍保留一次完整校验读取，实际吞吐需在 NAS 上实测。
-- 下载/预览先用登录 JWT 申请 `/api/transfer-ticket?hash=...&purpose=download|preview`，再由浏览器直接请求文件。凭证有效 15 分钟，绑定用户、文件和用途，不可用于其他 API；每次读取仍检查文件权限。已开始的下载不会因到期自动中断；预览使用独立页面，在到期前两分钟通过登录 JWT 续签单文件 HttpOnly Cookie，媒体 URL 不变，不因正常续期重置进度。恢复网络或页面重新可见时也检查续期；登录本身过期则提示重新登录，浏览器支持的音视频格式才可直接播放。旧式带 ticket 的直接预览 URL 不自动续期。部署反向代理时避免记录含 `ticket` 的完整 URL，并使用 HTTPS。
+- 下载/预览先用登录 JWT 申请 `/api/transfer-ticket?hash=...&purpose=download|preview`，再由浏览器直接请求文件。凭证有效 15 分钟，绑定用户、文件和用途，不可用于其他 API；每次读取仍检查文件权限。已开始的下载不会因到期自动中断；预览使用页内模糊背景弹窗，在到期前两分钟通过登录 JWT 续签单文件 HttpOnly Cookie，媒体 URL 不变，不因正常续期重置进度。恢复网络或页面重新可见时也检查续期；登录本身过期则提示重新登录，浏览器支持的音视频格式才可直接播放。旧式带 ticket 的直接预览 URL 不自动续期。部署反向代理时避免记录含 `ticket` 的完整 URL，并使用 HTTPS。
 - `/api/list` 默认每页 100，最多 200；支持 `limit`、`offset`、`sort=name|size|time`、`desc=0|1`、`q`、`dir`、`deleted=1`。返回筛选总数、当前页已摘要数及最多 180 字摘要预览；完整摘要走 `/api/file-info?hash=...`。`/api/v1/files/all` 仍用于 Agent 全量元数据同步。子目录列表暂未分页，深分页采用 OFFSET。
-- `embedding_threads=2`、`embedding_batch_size=8` 控制本地模型 CPU 线程和批大小；后台并发沿用 `summary_worker_count`，个人 NAS 建议保持 1。侧栏可暂停/恢复当前用户后台 AI，在处理阶段或 embedding 批次边界生效，不抢占已经执行的转换、远程模型调用或磁盘操作；暂停状态重启后清空，前台问答不暂停。这不是严格的带宽/内存配额。
+- `embedding_threads=2`、`embedding_batch_size=8` 控制本地模型 CPU 线程和批大小；后台并发沿用 `summary_worker_count`，个人 NAS 建议保持 1。服务运行期间后台 AI 始终启用，收起侧栏不影响任务。
 
 ### 回归与本机基准
 
@@ -196,7 +196,32 @@ export SMARTNAS_JWT_SECRET=change-me-to-a-long-random-secret
 ./scripts/start_smartnas.sh
 ```
 
-Agent 通过 DeepSeek 的 OpenAI-compatible `/chat/completions` 接口生成内容。启动前需要设置 `SMARTNAS_DEEPSEEK_API_KEY`，也可以使用 `DEEPSEEK_API_KEY`。
+### 本地千问
+
+如果本机已经有提供 OpenAI 兼容接口的千问服务，在配置文件中加入以下字段。请按本机推理服务的实际端口和模型别名填写。
+
+```json
+{
+  "llm_provider": "qwen-local",
+  "qwen_api_base": "http://127.0.0.1:62187/v1",
+  "qwen_model": "Qwen4-35B-A3B",
+  "qwen_timeout": 300
+}
+```
+
+本地模式直接调用回环地址的 `/v1/chat/completions`，不使用代理、不跟随重定向，也不会向千问传递云端密钥。千问不可用时不回退到云端。向量检索独立使用 `embedding_model`，离线部署时可填入已下载模型的绝对目录，并设置 `HF_HUB_OFFLINE=1`。修改配置后重启 Agent，可通过 `/api/agent/health` 核对 `llm_provider` 和 `llm_model`。
+
+本地千问驱动的云吞助手可以按当前页面顺序和上轮卡片顺序找文件，浏览账号可见的网盘目录，搜索索引，读取文档正文和查看图片。问“左边第二张拍了什么”会参考当前列表，接着问“这张用的什么相机”可以沿用上轮结果。选中文件以卡片展示，支持预览的格式可在当前页面打开。助手可以查询本账号的操作记录、提出移动和删除请求。移动需要核对目标路径并点击确认。删除弹窗列出文件名和目录，确认后只会移入回收站。文件中的描述和模型推断仍可能有误。
+
+照片预览先复用列表缩略图，再按屏幕尺寸加载长边最多 1440 或 2048 像素的高清图。点“查看原图”后可点击图片切换实际尺寸。小图（不超过 384 KiB）及动图直接显示原图。翻页时优先复用浏览器当前标签页内的高清图，重新核验访问权限。在上传、节省流量或 2G 模式下不启动相邻照片预加载。预览不改动原文件。
+
+云吞支持流式回复。可以说“帮我删除旅行文件夹”，弹窗会显示完整路径、子文件夹数和文件数。确认时会再次核对目录内容，若发生变动，需要重新发起。可在回收站恢复整个文件夹，包括空子目录。
+
+登录后选择顶部的“系统资源”查看 CPU、内存、网盘所在分区和 NVIDIA 显卡状态。页面可见时每 5 秒刷新。存储用量是整个分区的用量，个人文件用量见文件列表底部。
+
+查看图片需要支持视觉输入的本地千问。处理 MP4 时，助手用 FFmpeg 和 FFprobe 读取四个采样画面，不转录音频。默认从 `/usr/bin` 查找这两个程序，安装在其他位置时，在配置文件中设置 `ffmpeg_dir` 为它们所在的绝对目录。
+
+未指定 `llm_provider` 时沿用 DeepSeek，需要设置 `SMARTNAS_DEEPSEEK_API_KEY` 或 `DEEPSEEK_API_KEY`。
 
 也可以手动构建核心服务：
 
@@ -238,6 +263,9 @@ python3 scripts/agent_service.py
 - `POST /api/move`：移动。
 - `GET /api/folders`：列出目录。
 - `POST /api/folders`：创建目录。
+- `GET /api/folders/trash?path=...` 获取删除范围和版本，确认后以 POST 提交 path 和 version。
+- `POST /api/folders/restore?batch=...` 从回收站恢复整个目录。
+- `GET /api/agent/resources` 获取服务器资源快照，需要登录。
 - `GET /api/stats`：统计信息。
 - `GET /api/v1/files/search`：搜索文件。
 - `GET /api/v1/files/all`：列出当前用户所有未删除文件，供 Agent 递归同步。
@@ -313,6 +341,6 @@ python3 scripts/agent_service.py
 SmartNAS 的最终方向是一个自己掌控数据和服务边界的智能网盘：
 
 - 文件保存在本地。
-- 摘要和问答由独立 Agent 服务完成，当前接入 DeepSeek API。
+- 摘要和问答由独立 Agent 服务完成，可接入本地千问或 DeepSeek API。
 - 网盘能力和 AI 能力解耦，核心服务即使没有 Agent 也能独立运行。
 - 优先保证个人 NAS 场景下的可用性，再逐步补齐安全与规模化能力。

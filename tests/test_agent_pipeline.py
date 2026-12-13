@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent import metadata_store, query_planner, rag_pipeline, retrieval_service
+from agent import chat_service, metadata_store, query_planner, rag_pipeline, retrieval_service
 from agent.ranker import merge_retrieval_results, rank_chunk_results
 
 
@@ -30,6 +30,22 @@ class PipelineTests(unittest.TestCase):
         results = rank_chunk_results(merge_retrieval_results([a, a, b], [b]), 2)
         self.assertEqual(results[0]["hash"], "b")
         self.assertAlmostEqual(next(r["score"] for r in results if r["hash"] == "a"), 1 / 61)
+
+    def test_greeting_calls_model_without_searching_files(self):
+        with patch.object(chat_service, "create_chat_completion", return_value="你好！") as chat, patch.object(
+            chat_service, "plan_query", side_effect=AssertionError("no search for greetings")
+        ):
+            result = chat_service.answer_question("你好！", "token")
+        self.assertEqual(result["mode"], "chat")
+        self.assertEqual(result["response"], "你好！")
+        self.assertEqual(result["sources"], [])
+        self.assertEqual(chat.call_args.args[0][-1]["content"], "你好！")
+
+    def test_general_chat_never_overrides_file_scope(self):
+        raw = json.dumps({"route": "chat", "query": "什么是光合作用？"})
+        with patch.object(query_planner, "create_chat_completion", return_value=raw):
+            self.assertEqual(query_planner.plan_query("什么是光合作用？")["route"], "chat")
+            self.assertEqual(query_planner.plan_query("什么是光合作用？", route="rag")["route"], "rag")
 
     def test_planner_resolves_history_and_never_hyde_for_catalog(self):
         response = {"route": "catalog", "query": "The Republic", "queries": ["理想国"],
@@ -101,6 +117,57 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(evidence[0]["expanded_chunk_indices"], [0, 1, 2])
         self.assertNotIn("不可泄漏", evidence[0]["text"])
         self.assertLessEqual(len(evidence[0]["text"]), 100)
+
+    def test_album_overview_uses_visible_images_and_stored_topics(self):
+        files = [{"hash": "a", "name": "one.JPG", "summary": "一句话主题： 白色的花。\n相机信息"},
+                 {"hash": "b", "name": "two.png", "summary": "湖边风景。"},
+                 {"hash": "c", "name": "three.webp", "summary": ""},
+                 {"hash": "d", "name": "text.pdf", "summary": "非照片"}]
+        with patch.object(chat_service, "fetch_all_user_files", return_value=files), patch.object(
+            chat_service, "plan_query", side_effect=AssertionError("overview needs no search")
+        ):
+            result = chat_service.answer_question("我的照片都是关于什么内容的？", "token")
+        self.assertEqual([s["hash"] for s in result["sources"]], ["a", "b"])
+        self.assertIn("白色的花。", result["response"])
+        self.assertNotIn("非照片", result["response"])
+        self.assertEqual(result["pipeline"]["total_photos"], 3)
+        self.assertEqual(result["pipeline"]["missing_summaries"], 1)
+
+    def test_named_photo_evidence_does_not_mix_similar_filenames(self):
+        photos = [{"hash": name, "name": name, "summary": "画面描述"} for name in
+                  ["a.jpg", "ba.jpg", "b.jpg", "other.txt"]]
+        with patch.object(chat_service, "fetch_all_user_files", return_value=photos):
+            found = chat_service.named_photo_evidence("BA.JPG 的内容是什么？", "token")
+        self.assertEqual([s["filename"] for s in found], ["ba.jpg"])
+
+    def test_album_overview_reports_partial_coverage_and_empty_album(self):
+        photos = [{"hash": str(i), "name": f"{i}.jpg", "summary": "花"} for i in range(3)]
+        with patch.object(chat_service, "fetch_all_user_files", side_effect=[photos, []]), patch.object(
+            chat_service, "RAG_CANDIDATES", 2
+        ):
+            result = chat_service.photo_overview("token")
+            self.assertTrue(result["pipeline"]["truncated"])
+            self.assertEqual(len(result["sources"]), 2)
+            self.assertIn("只列出", result["response"])
+            self.assertEqual(chat_service.photo_overview("token")["sources"], [])
+
+    def test_passage_ids_resolve_to_verbatim_quoted_evidence(self):
+        candidate = json.dumps({"answer": "花是白色。[来源 2]", "citations": [{"id": 2, "passage": 2}]})
+        evidence = [{"text": "不同的照片"}, {"text": "照片信息\n白色的花。"}]
+        with patch.object(rag_pipeline, "RAG_GROUNDING", True), patch.object(
+            rag_pipeline, "create_chat_completion", side_effect=[candidate, '{"supported":true}']
+        ) as model:
+            result = rag_pipeline.grounded_answer("什么颜色？", evidence)
+        self.assertEqual(result["grounding"]["citations"][0]["quote"], "白色的花。")
+        self.assertNotIn("不同的照片", model.call_args.args[0][-1]["content"])
+
+    def test_bad_passages_are_rejected_separately_from_missing_evidence(self):
+        for number in [0, 2, True, "1"]:
+            candidate = json.dumps({"answer": "回答[来源 1]", "citations": [{"id": 1, "passage": number}]})
+            with patch.object(rag_pipeline, "create_chat_completion", return_value=candidate):
+                result = rag_pipeline.grounded_answer("问题", [{"text": "只有一段"}])
+            self.assertEqual(result["grounding"]["status"], "rejected")
+            self.assertNotEqual(result["answer"], rag_pipeline.grounded_answer("问题", [])["answer"])
 
     def test_grounding_accepts_only_real_quotes_and_supported_answer(self):
         evidence = [{"hash": "a", "filename": "a.txt", "text": "柏拉图讨论正义。"}]

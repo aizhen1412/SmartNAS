@@ -16,6 +16,8 @@ namespace smartnas
             sqlite3_stmt *stmt;
             bool success = false;
 
+            // Check the schema cookie before resolving nested FTS and activity triggers.
+            sqlite3_exec(db_, "SELECT 1 FROM files LIMIT 1", nullptr, nullptr, nullptr);
             if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK)
             {
                 sqlite3_bind_text(stmt, 1, meta.file_hash.c_str(), -1, SQLITE_TRANSIENT);

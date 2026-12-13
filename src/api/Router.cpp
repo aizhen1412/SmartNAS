@@ -157,6 +157,10 @@ namespace smartnas
             {
                 handle_list_all_files(server_task);
             }
+            else if ((uri == "/api/v1/activity" || uri.rfind("/api/v1/activity?", 0) == 0) && method == "GET")
+            {
+                handle_activity(server_task);
+            }
             else if (uri == "/api/v1/me" && method == "GET")
             {
                 handle_current_user(server_task);
@@ -180,6 +184,11 @@ namespace smartnas
             else if (uri.rfind("/api/move", 0) == 0 && method == "POST")
             {
                 handle_move_file(server_task);
+            }
+            else if ((uri.rfind("/api/folders/trash?", 0) == 0 && (method == "GET" || method == "POST")) ||
+                     (uri.rfind("/api/folders/restore?", 0) == 0 && method == "POST"))
+            {
+                handle_folder_trash(server_task);
             }
             else if (uri.rfind("/api/folders/rename", 0) == 0 && method == "POST")
             {

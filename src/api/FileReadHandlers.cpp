@@ -30,6 +30,34 @@ namespace smartnas
     {
         using namespace detail;
 
+        void Router::handle_activity(WFHttpTask *task)
+        {
+            auto *resp = task->get_resp();
+            const auto owner = get_authenticated_user(task->get_req());
+            if (owner.empty()) { send_json_error(resp, "Authentication required", "401"); return; }
+            const std::string uri = task->get_req()->get_request_uri();
+            const auto value = get_query_value(uri, "offset");
+            if (value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos)
+            { send_json_error(resp, "Invalid offset", "400"); return; }
+            int offset = value.empty() ? 0 : std::stoi(value);
+            std::vector<db::DatabaseManager::Activity> rows;
+            if (!db::DatabaseManager::get_instance().recent_activity(owner, get_query_value(uri, "kind"),
+                get_query_value(uri, "q"), offset, rows))
+            { send_json_error(resp, "Activity unavailable", "500"); return; }
+            std::string body = R"({"events":[)";
+            for (size_t i = 0; i < rows.size() && i < 50; ++i)
+            {
+                if (i) body += ",";
+                const auto &row = rows[i];
+                body += R"({"time":")" + row.time + R"(","kind":")" + row.kind +
+                        R"(","path":")" + escape_json_string(row.path) + R"(","destination":")" +
+                        escape_json_string(row.destination) + R"("})";
+            }
+            body += rows.size() > 50 ? R"(],"more":true})" : R"(],"more":false})";
+            resp->add_header_pair("Cache-Control", "private, no-store");
+            send_json(resp, body);
+        }
+
         void Router::handle_file_info(WFHttpTask *task)
         {
             auto *resp = task->get_resp();
@@ -59,6 +87,8 @@ namespace smartnas
             { resp->set_status_code("400"); return; }
             if (!db::DatabaseManager::get_instance().get_user_file_metadata(user, hash, meta) || meta.deleted)
             { resp->set_status_code("404"); return; }
+            if (get_query_value(uri, "renew") != "1")
+                db::DatabaseManager::get_instance().record_transfer(user, purpose, meta);
             const auto ticket = jwt::create().set_issuer("smartnas-transfer")
                 .set_issued_at(std::chrono::system_clock::now())
                 .set_expires_at(std::chrono::system_clock::now() + std::chrono::minutes(15))
@@ -137,6 +167,7 @@ namespace smartnas
 
             // 3. 从数据库读取该用户的文件列表
             // 确保你的 DatabaseManager.cpp 里已经实现了 get_user_files
+            const auto kind = get_query_value(uri, "kind");
             int limit = 100, offset = 0;
             try {
                 const auto l = get_query_value(uri, "limit"), o = get_query_value(uri, "offset");
@@ -149,11 +180,11 @@ namespace smartnas
             std::vector<core::FileMetadata> files;
             try { files = db::DatabaseManager::get_instance().get_file_page(username, directory, deleted,
                 get_query_value(uri, "q"), get_query_value(uri, "sort"), get_query_value(uri, "desc") != "0",
-                limit, offset, total, summaries, get_query_value(uri, "cursor"), next_cursor); }
+                limit, offset, total, summaries, get_query_value(uri, "cursor"), next_cursor, kind); }
             catch (const std::invalid_argument &) {
                 resp->set_status_code("400"); resp->append_output_body("{\"error\":\"Invalid listing cursor\"}"); return;
             }
-            auto folders = deleted ? std::vector<core::FolderMetadata>{} :
+            auto folders = (deleted || (!kind.empty() && kind != "all")) ? std::vector<core::FolderMetadata>{} :
                 db::DatabaseManager::get_instance().get_user_folders(username, directory);
 
             // 4. 手动构造 JSON 字符串
@@ -162,6 +193,19 @@ namespace smartnas
                 ",\"nextCursor\":\"" + escape_json_string(next_cursor) + "\"" +
                 ",\"directory\":\"" + escape_json_string(directory) + "\",\"folders\":[";
             bool first_folder = true;
+            if (deleted && !offset && get_query_value(uri, "cursor").empty() && (kind.empty() || kind=="all"))
+            {
+                const auto query = get_query_value(uri, "q");
+                for (const auto &tree : db::DatabaseManager::get_instance().trashed_trees(username))
+                {
+                    if (tree.path.find(query) == std::string::npos) continue;
+                    if (!first_folder) json += ",";
+                    json += R"({"name":")" + escape_json_string(tree.path) + R"(","path":")" +
+                        escape_json_string(tree.path) + R"(","batch":")" + std::to_string(tree.created_time) +
+                        R"(","createdTime":)" + std::to_string(tree.created_time) + "}";
+                    first_folder = false;
+                }
+            }
             if (!deleted)
             {
                 std::string prefix = directory == "/" ? "/" : directory + "/";
@@ -244,6 +288,8 @@ namespace smartnas
                     json += ",";
                 json += "{\"name\":\"" + escape_json_string(files[i].filename) + "\",";
                 json += "\"hash\":\"" + escape_json_string(files[i].file_hash) + "\",";
+                json += "\"rawSize\":" + std::to_string(files[i].file_size) + ",";
+                json += "\"uploadTime\":" + std::to_string(files[i].upload_time) + ",";
                 json += "\"summary\":\"" + escape_json_string(files[i].summary) + "\",";
                 json += "\"tags\":" + (files[i].tags.empty() ? "[]" : files[i].tags) + ",";
                 json += "\"directory\":\"" + escape_json_string(files[i].directory) + "\"}";

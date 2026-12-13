@@ -6,6 +6,25 @@
 #include <memory>
 
 namespace {
+std::string file_kind_filter(const std::string &kind) {
+    if (kind.empty() || kind == "all") return "";
+    auto matches = [](std::initializer_list<const char *> extensions) {
+        std::string clause;
+        for (auto extension : extensions) {
+            if (!clause.empty()) clause += " OR ";
+            clause += std::string("file_name LIKE '%.") + extension + "'";
+        }
+        return "(" + clause + ")";
+    };
+    static const auto photo = matches({"jpg","jpeg","png","webp","gif","bmp","tiff","tif","heic","avif","svg"});
+    static const auto doc = matches({"pdf","doc","docx","xls","xlsx","ppt","pptx","txt","md","csv","epub","rtf","odt"});
+    static const auto video = matches({"mp4","mov","avi","mkv","webm","m4v","flv"});
+    if (kind == "photo") return " AND " + photo;
+    if (kind == "doc") return " AND " + doc;
+    if (kind == "video") return " AND " + video;
+    if (kind == "other") return " AND NOT (" + photo + " OR " + doc + " OR " + video + ")";
+    throw std::invalid_argument("Unknown file type");
+}
 std::string hex_text(const std::string &text) {
     static const char *digits = "0123456789abcdef";
     std::string hex;
@@ -38,16 +57,17 @@ namespace smartnas
         std::vector<core::FileMetadata> DatabaseManager::get_file_page(const std::string &owner,
             const std::string &directory, bool deleted, const std::string &query, const std::string &sort,
             bool descending, int limit, int offset, long long &total, long long &summaries,
-            const std::string &cursor, std::string &next_cursor)
+            const std::string &cursor, std::string &next_cursor, const std::string &kind)
         {
             auto reader = read_connection();
             auto *db = reader.get();
             next_cursor.clear();
+            const auto kind_filter = file_kind_filter(kind);
             const std::string column = sort == "name" ? "file_name COLLATE NOCASE" : sort == "size" ? "file_size" : "upload_time";
             // Scope the opaque cursor to the exact filter/sort, and retain int64
             // timestamps as text rather than passing them through JS numbers.
             const auto context = hex_text(owner) + ":" + hex_text(directory) + ":" + std::to_string(deleted) +
-                ":" + hex_text(query) + ":" + column + ":" + std::to_string(descending);
+                ":" + hex_text(query) + ":" + kind + ":" + column + ":" + std::to_string(descending);
             const auto scope = utils::HashUtil::sha256(context.data(), context.size()).substr(0, 16);
             std::string anchor;
             long long anchor_id = 0;
@@ -73,7 +93,7 @@ namespace smartnas
             // For trigram candidates, use rowid lookups instead of letting SQLite
             // scan a whole directory's sorting index before applying the IN set.
             const std::string where = std::string(trigram ? " FROM files NOT INDEXED" : " FROM files") + " WHERE owner=?1 AND deleted=?2" +
-                std::string(deleted ? "" : " AND directory=?4") +
+                std::string(deleted ? "" : " AND directory=?4") + kind_filter +
                 (query.empty() ? "" : " AND (instr(lower(file_name),lower(?5))>0 OR instr(lower(summary),lower(?6))>0 OR instr(lower(tags),lower(?7))>0)") +
                 (trigram ? " AND id IN (SELECT rowid FROM file_search WHERE file_search MATCH ?8)" : "");
             auto bind = [&](sqlite3_stmt *stmt) {
@@ -92,7 +112,7 @@ namespace smartnas
             const int version = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
             sqlite3_finalize(stmt);
             if (version != reader.slot.version) { reader.slot.counts.clear(); reader.slot.version = version; }
-            const auto count_key = hex_text(owner) + ":" + hex_text(directory) + ":" + std::to_string(deleted) + ":" + hex_text(query);
+            const auto count_key = hex_text(owner) + ":" + hex_text(directory) + ":" + std::to_string(deleted) + ":" + hex_text(query) + ":" + kind;
             const auto cached = reader.slot.counts.find(count_key);
             std::string sql;
             if (cached != reader.slot.counts.end()) total = cached->second;

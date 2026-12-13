@@ -13,41 +13,38 @@ class ResourceTests(unittest.TestCase):
         resource_control.reset_background_shutdown()
         resource_control.set_background_owner()
 
-    def test_pause_scoped_to_background_owner(self):
-        resource_control.set_background_paused("alice", True)
-        resource_control.set_background_owner("bob")
+    def test_background_runs_without_user_pause(self):
+        resource_control.set_background_owner("alice")
         resource_control.wait_background()
-        resource_control.set_background_owner()
-        resource_control.wait_background()
-        self.assertEqual(resource_control.background_status("alice"), {"paused": True})
-        self.assertEqual(resource_control.background_status("bob"), {"paused": False})
+        self.assertFalse(resource_control.background_stopping())
 
-    def test_paused_cancel_does_not_block(self):
+    def test_individual_cancel_does_not_block(self):
         event = threading.Event()
         event.set()
         resource_control.set_background_owner("alice", event)
-        resource_control.set_background_paused("alice", True)
         with self.assertRaises(resource_control.BackgroundCancelled):
             resource_control.wait_background()
 
-    def test_shutdown_wakes_paused_worker_and_allows_process_exit(self):
+    def test_shutdown_stops_background_worker_and_allows_process_exit(self):
         code = '''
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from agent.resource_control import *
 ready = threading.Event()
+proceed = threading.Event()
 def job():
     set_background_owner("owner")
     ready.set()
+    proceed.wait(2)
     try:
         wait_background()
     except BackgroundCancelled:
         return "cancelled"
-set_background_paused("owner", True)
 pool = ThreadPoolExecutor(max_workers=1)
 future = pool.submit(job)
 assert ready.wait(2)
 request_background_shutdown()
+proceed.set()
 assert future.result(timeout=2) == "cancelled"
 pool.shutdown(wait=True, cancel_futures=True)
 '''

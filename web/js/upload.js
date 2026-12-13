@@ -19,7 +19,7 @@
                     else if (data.hash) finish(null, data.hash);
                     else progress(data.processed, data.total);
                 };
-                worker.postMessage({file});
+                worker.postMessage({file, webCryptoLimit: runtimeConfig.webCryptoLimit});
             });
         }
 
@@ -32,7 +32,30 @@
             });
         }
 
-        async function uploadRequest(url, options, stage, timeoutMs = 120000) {
+        // A chunk may take several seconds through an SSH tunnel. Report bytes
+        // while the browser sends them, but only commit progress after the ACK.
+        function sendChunk(url, options, signal, onProgress) {
+            return new Promise((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                const abort = () => xhr.abort();
+                xhr.open('POST', url);
+                for (const [key, value] of Object.entries(options.headers)) xhr.setRequestHeader(key, value);
+                xhr.upload.onprogress = event => onProgress(event.loaded);
+                xhr.onload = () => resolve({
+                    status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300,
+                    statusText: xhr.statusText, text: async () => xhr.responseText
+                });
+                xhr.onerror = () => reject(new TypeError('网络连接中断'));
+                xhr.onabort = () => reject(new DOMException('Cancelled', 'AbortError'));
+                xhr.onloadend = () => signal.removeEventListener('abort', abort);
+                signal.throwIfAborted();
+                signal.addEventListener('abort', abort, {once: true});
+                onProgress(0);
+                xhr.send(options.body);
+            });
+        }
+
+        async function uploadRequest(url, options, stage, timeoutMs = 120000, onProgress = null) {
             for (let attempt = 0; ; attempt++) {
                 options.signal.throwIfAborted();
                 const controller = new AbortController();
@@ -42,7 +65,9 @@
                 const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
                 let retryError;
                 try {
-                    const response = await fetch(url, {...options, signal: controller.signal});
+                    const response = onProgress && typeof XMLHttpRequest !== 'undefined'
+                        ? await sendChunk(url, options, controller.signal, onProgress)
+                        : await fetch(url, {...options, signal: controller.signal});
                     const retryable = response.status === 429 || response.status >= 500;
                     try { return await readUploadResponse(response, stage); }
                     catch (error) { error.retryable = retryable; throw error; }
@@ -73,12 +98,18 @@
             const label = document.getElementById('upload-status');
             panel.hidden = false;
             const status = text => { label.textContent = text; };
-            const chunkSize = runtimeConfig.uploadChunkSize;
-            const concurrency = Math.max(1, Math.min(8, runtimeConfig.uploadConcurrency));
+            const concurrency = Math.max(1, Math.min(6, runtimeConfig.uploadConcurrency));
+            // Balance medium files across the available connections, keeping
+            // the configured chunk size for large transfers and short files.
+            const mib = 1024 * 1024;
+            const chunkSize = file.size >= 8 * mib
+                ? Math.min(runtimeConfig.uploadChunkSize, Math.ceil(file.size / concurrency / mib) * mib)
+                : runtimeConfig.uploadChunkSize;
             const total = Math.ceil(file.size / chunkSize);
             const directory = window.SmartNASState.currentDirectory;
             const auth = {Authorization: `Bearer ${token}`};
             let workers = [];
+            const began = performance.now();
             try {
                 const hash = await hashInWorker(file, signal, (done, bytes) => {
                     status(`校验 ${bytes ? Math.floor(done / bytes * 100) : 100}%`);
@@ -92,6 +123,15 @@
                 let completedBytes = file.size - missing.reduce((sum, i) => sum + Math.min(chunkSize, file.size - i * chunkSize), 0);
                 const resumedBytes = completedBytes;
                 const started = performance.now();
+                const sending = new Map();
+                const showProgress = () => {
+                    const bytes = completedBytes + Array.from(sending.values()).reduce((a, b) => a + b, 0);
+                    const seconds = (performance.now() - started) / 1000;
+                    const speed = seconds > 0.1 ? (bytes - resumedBytes) / seconds / 1048576 : 0;
+                    const pct = Math.min(99, Math.floor(bytes / Math.max(file.size, 1) * 100));
+                    status(`上传 ${pct}% · ${(bytes / mib).toFixed(1)} / ${(file.size / mib).toFixed(1)} MiB` +
+                        (speed > 0 ? ` · ${speed.toFixed(2)} MiB/s` : '') + (bytes === file.size ? ' · 等待服务器确认' : ''));
+                };
                 const worker = async () => {
                     while (next < missing.length) {
                         signal.throwIfAborted();
@@ -101,22 +141,33 @@
                             method: 'POST', signal,
                             headers: {...auth, 'File-Hash': hash, 'Chunk-Index': index},
                             body: chunk
-                        }, `分片 ${index + 1}`);
+                        }, `分片 ${index + 1}`, 120000, bytes => {
+                            sending.set(index, Math.min(bytes, chunk.size));
+                            showProgress();
+                        });
+                        sending.delete(index);
                         completedBytes += chunk.size;
-                        const speed = (completedBytes - resumedBytes) / Math.max(0.001, (performance.now() - started) / 1000) / 1048576;
-                        status(`上传 ${file.size ? Math.floor(completedBytes / file.size * 100) : 100}% · ${speed.toFixed(1)} MiB/s`);
+                        showProgress();
                     }
                 };
                 workers = Array.from({length: Math.min(concurrency, missing.length)}, worker);
                 await Promise.all(workers);
+                const sent = performance.now();
                 status('合并、校验并提交…');
                 const committed = await uploadRequest(`${API_BASE}/api/upload/merge`, {
                     method: 'POST', signal,
                     headers: {...auth, 'File-Name': encodeURIComponent(file.name), 'File-Hash': hash,
                         'Total-Chunks': total, 'File-Size': file.size, Directory: encodeURIComponent(directory)}
                 }, '提交文件', 900000);
-                showToast(init.status === 'exists' ? '秒传完成' : '上传完成');
+                const ended = performance.now();
+                const elapsed = (ended - began) / 1000;
+                const speed = (file.size - resumedBytes) / mib / Math.max(0.001, (sent - started) / 1000);
+                showToast(init.status === 'exists' ? '秒传完成' :
+                    `上传完成 · ${elapsed.toFixed(1)} 秒` + (speed > 0 ? ` · ${speed.toFixed(2)} MiB/s` : ''));
+                console.info('SmartNAS 上传耗时 (ms)', {prepare: Math.round(started - began),
+                    transfer: Math.round(sent - started), commit: Math.round(ended - sent)});
                 fetchFileList();
+                refreshUsage();
                 if (committed.needsSummary !== false && isSummarizableFile(file.name)) startSummarizeByHash(hash, {silent: true});
             } catch (error) {
                 const cancelled = signal.aborted;

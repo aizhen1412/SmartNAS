@@ -59,7 +59,7 @@ Agent 默认通过 `http://127.0.0.1:8080` 访问 Core。
 | `SMARTNAS_VECTOR_DIR` | `var/cache/vector` | 向量、关键词与元数据 SQLite 存储目录 |
 | `SMARTNAS_EMBEDDING_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | 本地多语言 Embedding 模型，384 维，默认输入上限 128 tokens |
 | `SMARTNAS_EMBEDDING_THREADS` | `2` | 本地模型 CPU 线程数 |
-| `SMARTNAS_EMBEDDING_BATCH_SIZE` | `8` | Embedding 批大小；批间可暂停后台任务 |
+| `SMARTNAS_EMBEDDING_BATCH_SIZE` | `8` | Embedding 批大小，批间检查取消请求 |
 | `SMARTNAS_RAG_CHUNK_TOKENS` | `120` | RAG 正文块 token 上限，另为特殊 token 留出空间，受模型输入上限约束 |
 | `SMARTNAS_RAG_CHUNK_OVERLAP_TOKENS` | `24` | RAG 分块重叠 token 数，最大为实际块上限减一 |
 | `SMARTNAS_RAG_TOP_K` | `6` | 默认召回数量 |
@@ -105,6 +105,10 @@ Authorization: Bearer <token>
 
 返回模型配置、依赖状态、缓存路径、RAG 参数和支持格式。
 
+### 照片预览
+
+`GET /api/agent/thumbnail/{file_hash}` 需要登录，长边参数 `edge` 仅允许 720（默认）、1440 和 2048。服务端按内容哈希和尺寸在内存中缓存最多 128 张、总计 64 MiB 的预览图，命中时仍向 Core 验证可见性。高清图遇到动画时返回 204 以便浏览器播放原文件。原图由 Core 的预览接口提供。浏览器保留最近最多 12 张、总计 16 MiB 的高清预览，仅在当前页面内使用。相邻图片预取不申请传输凭证，不会产生用户预览操作记录。
+
 ### 普通聊天
 
 - `POST /api/agent/chat`：非流式聊天，请求体为 `{"prompt":"..."}`。
@@ -121,7 +125,7 @@ data: {"type":"done"}
 data: {"type":"error","message":"错误信息"}
 ```
 
-接口先发送 `status` 事件（`message` 为检索状态），完成答案生成与证据核查后发送一个 `delta`，最后发送带 `mode`、`sources`、`grounding` 的 `done`。为避免把未验证的答案先显示给用户，目前不是逐 token 输出，首段答案等待时间会增加。
+`chat/stream` 先发送 `status`，云吞调用工具时会继续推送查询状态。本机千问生成的自然语言回答通过多个 `delta` 逐段追加，工具参数和内部 JSON 不展示。快速目录查询和确认请求可直接返回完整结果。若最终校正的文本与已发送的内容不同，客户端需按 `replace.content` 替换显示内容。最后的 `done` 包含 `mode`、`sources`、`grounding` 和可选的 `proposal`。只有收到有效提案后，客户端才可让用户确认操作。
 
 ### 文件摘要与标签
 
@@ -179,7 +183,15 @@ Web UI 在登录后会自动扫描并补齐缺失摘要；文件上传、恢复�
 
 ## 7. 后台任务与审计
 
-`GET /api/agent/background` 返回当前用户 `paused` 状态；`POST /api/agent/background` 接受 `{"paused":true}` 或 `false`。Web 侧栏可切换。暂停是协作式的，只影响当前用户后台摘要/索引，在阶段或 embedding 批次边界等待；不抢占正在执行的转换或模型请求，不阻止前台问答。状态保存在内存，重启后恢复默认未暂停。默认单 worker 下，已暂停的任务可能占住 worker 并使后续任务等待，适用于个人 NAS 而非多租户调度。
+`GET /api/agent/background` 返回 `{"paused": false}`。后台 AI 随服务运行，暂停写接口已移除，收起侧栏不会中断任务。
+
+千问通过 `GET /api/v1/activity` 读取当前账号的操作记录。支持 `kind`、路径关键词 `q` 和 `offset`，每页最多 50 条。文件和目录变更由 SQLite 在同一事务中记录。预览、下载记录的是凭证请求，不能据此断言传输已完成。日志按 UTC 保存，页面按浏览器本地时间展示。日志从启用时开始，保留最近约 2 万条，不包含文件正文或访问凭证。
+
+聊天响应或 SSE 的 `done` 事件可带有 `proposal`。移动和删除仅按用户界面核对的文件清单执行。客户端向 `POST /api/agent/actions/decision` 发送 `{"id":"提案标识","confirmed":true}` 确认，或传入 `false` 取消。标识绑定登录令牌，五分钟内有效，使用一次即失效。服务重新核对原文件路径和上传时间，不会覆盖同名文件。批量操作逐项执行，遇到失败会停止并报告已完成的数量。删除仅移入回收站。
+
+`delete_folder` 提案显示 `target`、`fileCount`、`folderCount`（不含目标目录本身）。服务端在同一个事务内校验目录快照并移动整个目录，快照变动则拒绝执行。根目录不可删除。回收站列表的 `folders[].batch` 是字符串，客户端应原样传递。
+
+`GET /api/agent/resources` 需要登录。Linux 系统资源数据按需采样并缓存两秒，存储空间取自数据目录所在分区。无法调用 nvidia-smi 时返回空显卡列表。
 
 摘要任务使用单工作线程执行，避免多个文档转换和本地 embedding 同时挤占内存。相同用户、相同文件的待处理任务会去重。任务状态包括：
 
@@ -191,7 +203,7 @@ Web UI 在登录后会自动扫描并补齐缺失摘要；文件上传、恢复�
 - `partial_success`（部分阶段完成，可从失败阶段重试）
 - `failed`
 
-任务记录保存在 `var/cache/agent_tasks.db`。正常关闭时，服务会唤醒暂停任务、取消排队任务并持久化取消状态，等待正在执行的阶段返回后关闭线程池；不会强杀转换线程或正在进行的远程请求。异常退出后重启时，残留的未完成任务标记为失败。两种情况均可通过重试接口重新排队。
+任务记录保存在 `var/cache/agent_tasks.db`。正常关闭时，服务会取消排队任务并持久化取消状态，等待正在执行的阶段返回后关闭线程池；不会强杀转换线程或正在进行的远程请求。异常退出后重启时，残留的未完成任务标记为失败。两种情况均可通过重试接口重新排队。
 
 审计日志采用轮转 JSONL，记录用户、操作、状态、耗时、线程及结果或错误。默认路径为 `var/log/agent_audit.jsonl`，文件权限会尝试设置为 `0600`。
 

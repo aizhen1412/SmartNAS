@@ -31,6 +31,11 @@ namespace smartnas
             bool authenticate_user(const std::string &username, const std::string &password);
 
             // --- 文件元数据、查询与变更 ---
+            struct Activity { std::string time, kind, path, destination; };
+            bool recent_activity(const std::string &, const std::string &, const std::string &, int, std::vector<Activity> &);
+            void record_transfer(const std::string &, const std::string &, const core::FileMetadata &);
+            bool apply_confirmed_action(const std::string &, const std::string &, const std::string &,
+                                        const std::string &, const std::string &, const std::string &);
             bool save_file_metadata(const core::FileMetadata &meta);
             bool folder_exists(const std::string &username, const std::string &path);
             bool update_file_summary(const std::string &owner, const std::string &hash, const std::string &summary);
@@ -54,11 +59,15 @@ namespace smartnas
             std::vector<core::FileMetadata> get_file_page(const std::string &owner, const std::string &directory,
                 bool deleted, const std::string &query, const std::string &sort, bool descending,
                 int limit, int offset, long long &total, long long &summaries,
-                const std::string &cursor, std::string &next_cursor);
+                const std::string &cursor, std::string &next_cursor, const std::string &kind = "");
             long long get_user_storage_usage(const std::string &username);
             std::vector<core::FileMetadata> search_files_by_summary(const std::string &owner, const std::string &keyword);
 
             // --- 文件夹 ---
+            struct TreeSnapshot { std::string version; int files=0, folders=0; };
+            bool trash_tree(const std::string &, const std::string &, const std::string &, TreeSnapshot &);
+            bool restore_tree(const std::string &, const std::string &);
+            std::vector<core::FolderMetadata> trashed_trees(const std::string &);
             bool create_folder(const std::string &username, const std::string &path);
             bool delete_folder(const std::string &username, const std::string &path);
             bool move_folder(const std::string &username, const std::string &path, const std::string &new_path);

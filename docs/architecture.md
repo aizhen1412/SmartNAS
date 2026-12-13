@@ -106,7 +106,7 @@ Agent 更详细的接口和缓存说明见 [agent-service.md](agent-service.md)�
 - `web/js/files.js`：文件列表、排序、面包屑、图标和操作菜单渲染。
 - `web/js/upload.js`：Worker SHA-256、分片和并发上传。
 - `web/js/operations.js`：下载、预览、摘要任务和文件/文件夹变更。
-- `web/js/file-qa.js`：Markdown 查看和单文件流式问答。
+- `web/js/preview.js` 负责页内预览、摘要和操作记录弹窗。
 - `web/js/chat.js`：右侧 Agent 对话、停止生成和 SSE 消费。
 - `web/js/bootstrap.js`：等待运行时配置后初始化页面。
 - `web/vendor/hash-wasm-sha256.umd.min.js`：大文件增量 SHA-256 第三方实现。

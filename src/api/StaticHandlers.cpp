@@ -125,6 +125,7 @@ namespace smartnas
                 {"/assets/js/operations.js", {config.web_path("js/operations.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/js/file-qa.js", {config.web_path("js/file-qa.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/js/chat.js", {config.web_path("js/chat.js").string(), "application/javascript; charset=utf-8"}},
+                {"/assets/js/resources.js", {config.web_path("js/resources.js").string(), "application/javascript; charset=utf-8"}},
                 {"/assets/js/bootstrap.js", {config.web_path("js/bootstrap.js").string(), "application/javascript; charset=utf-8"}},
             };
             const auto url = uri.substr(0, uri.find('?'));

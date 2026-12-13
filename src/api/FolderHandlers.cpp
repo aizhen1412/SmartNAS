@@ -23,6 +23,36 @@ namespace smartnas
     {
         using namespace detail;
 
+        void Router::handle_folder_trash(WFHttpTask *task)
+        {
+            auto *req = task->get_req();
+            auto *resp = task->get_resp();
+            const auto owner = get_authenticated_user(req);
+            if (owner.empty()) { send_json_error(resp,"Authentication required","401"); return; }
+            const std::string uri = req->get_request_uri();
+            auto &database = db::DatabaseManager::get_instance();
+            resp->add_header_pair("Cache-Control", "no-store");
+            if (uri.rfind("/api/folders/restore?", 0) == 0)
+            {
+                const auto batch = get_query_value(uri, "batch");
+                if (batch.empty() || batch.size()>19 || batch.find_first_not_of("0123456789")!=std::string::npos ||
+                    !database.restore_tree(owner, batch))
+                { send_json_error(resp, "Folder unavailable or file conflict", "409"); return; }
+                send_json(resp, R"({"status":"success"})");
+                return;
+            }
+            auto path = get_query_value(uri, "path");
+            const bool commit = std::string(req->get_method()) == "POST";
+            const auto version = commit ? get_query_value(uri, "version") : "";
+            if (path == "/" || path != normalize_dir(path) || (commit && !is_sha256_hex(version)))
+            { send_json_error(resp, "Invalid folder or snapshot", "400"); return; }
+            db::DatabaseManager::TreeSnapshot tree;
+            if (!database.trash_tree(owner, path, version, tree))
+            { send_json_error(resp,"Folder changed or missing","409"); return; }
+            send_json(resp, R"({"version":")" + tree.version + R"(","files":)" + std::to_string(tree.files) +
+                      R"(,"folders":)" + std::to_string(tree.folders) + "}");
+        }
+
         void Router::handle_folders(WFHttpTask *task)
         {
             auto *req = task->get_req();

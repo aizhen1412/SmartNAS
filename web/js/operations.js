@@ -1,23 +1,8 @@
-        async function toggleBackgroundAI() {
-            try {
-                const headers = {Authorization: `Bearer ${getAuthToken()}`, 'Content-Type': 'application/json'};
-                const current = await fetch(`${AGENT_BASE}/api/agent/background`, {headers});
-                if (!current.ok) throw new Error('无法读取后台状态');
-                const {paused} = await current.json();
-                const response = await fetch(`${AGENT_BASE}/api/agent/background`, {
-                    method: 'POST', headers, body: JSON.stringify({paused: !paused})
-                });
-                if (!response.ok) throw new Error('无法更新后台状态');
-                showToast(paused ? '后台 AI 已恢复' : '后台 AI 将在下一处理阶段暂停，前台问答仍可使用');
-            } catch (error) { showToast(error.message, true); }
-        }
-
         async function openTransfer(hash, purpose) {
             const token = getAuthToken();
             if (!token) throw new Error("请先登录");
             if (purpose === 'preview') {
-                window.open(`/assets/preview.html?${new URLSearchParams({hash})}`, '_blank', 'noopener,noreferrer');
-                return;
+                return openPreviewDialog(hash);
             }
             const params = new URLSearchParams({hash, purpose: 'download'});
             const response = await fetch(`${API_BASE}/api/transfer-ticket?${params}`, {
@@ -53,7 +38,6 @@
             try {
                 const response = await fetch(`${AGENT_BASE}/api/agent/summarize/start`, {
                     method: 'POST',
-                    keepalive: true,
                     headers: {
                         'Content-Type': 'application/json',
                         'Authorization': `Bearer ${token}`
@@ -71,7 +55,7 @@
                 ensureSummaryPolling();
             } catch (e) {
                 console.error("摘要生成失败:", e);
-                if (!silent) showToast(`摘要生成失败: ${e.message}`, true);
+                showToast(`文件已保存，摘要任务提交失败：${e.message}。可在文件菜单重试`, true);
             }
         }
 
@@ -257,7 +241,8 @@
         function confirmDelete(hash) {
             fileToDelete = hash;
             folderToDelete = null;
-            document.getElementById('deleteModalTitle').textContent = '删除文件';
+            const file = window.SmartNASState.files.find(item => item.hash === hash);
+            document.getElementById('deleteModalTitle').textContent = '删除「' + (file?.name || '文件') + '」？';
             document.getElementById('deleteModalDescription').textContent = '文件会移入回收站，之后可以恢复或永久删除。';
             openModal('deleteModal');
             document.getElementById('confirmDeleteBtn').onclick = async () => {
@@ -293,6 +278,7 @@
                 if (response.ok) {
                     showToast("删除成功");
                     fetchFileList(); // 刷新列表
+                    refreshUsage();
                 } else {
                     showToast("删除失败或没有权限", true);
                 }
@@ -329,6 +315,7 @@
             });
             showToast(res.ok ? "已永久删除" : "永久删除失败", !res.ok);
             fetchFileList();
+            refreshUsage();
         }
 
         function renameByHash(hash, oldName) {
@@ -406,22 +393,9 @@
             `).join('');
         }
 
-        async function moveByHash(hash) {
-            const token = getAuthToken();
-            if (!token) return;
-            pendingMoveFileHash = hash;
-            pendingMoveFolderPath = '';
-            const input = document.getElementById('moveFilePath');
-            input.value = window.SmartNASState.currentDirectory || '/';
-            await loadMovePathSuggestions(token);
-            openModal('moveFileModal');
-            setTimeout(() => input.focus(), 0);
-        }
-
         async function moveFolderByPath(encodedPath) {
             const token = getAuthToken();
             if (!token) return;
-            pendingMoveFileHash = '';
             pendingMoveFolderPath = decodeURIComponent(encodedPath);
             const input = document.getElementById('moveFilePath');
             input.value = window.SmartNASState.currentDirectory || '/';
@@ -442,10 +416,8 @@
             button.disabled = true;
             button.classList.add('opacity-60');
             try {
-                const movingFolder = Boolean(pendingMoveFolderPath);
-                const url = movingFolder
-                    ? `${API_BASE}/api/folders/move?path=${encodeURIComponent(pendingMoveFolderPath)}&dir=${encodeURIComponent(dir)}`
-                    : `${API_BASE}/api/move?hash=${encodeURIComponent(pendingMoveFileHash)}&dir=${encodeURIComponent(dir)}`;
+                if (!pendingMoveFolderPath) return;
+                const url = `${API_BASE}/api/folders/move?path=${encodeURIComponent(pendingMoveFolderPath)}&dir=${encodeURIComponent(dir)}`;
                 const res = await fetch(url, {
                     method: 'POST',
                     headers: { 'Authorization': `Bearer ${token}` }
@@ -454,9 +426,6 @@
                 if (res.ok) {
                     closeModal('moveFileModal');
                     fetchFileList();
-                    if (!movingFolder) {
-                        startSummarizeByHash(pendingMoveFileHash, { force: true, silent: true });
-                    }
                 }
             } catch (error) {
                 showToast(`移动失败：${error.message}`, true);
@@ -493,13 +462,14 @@
         async function createFolder() {
             const token = getAuthToken();
             if (!token) return;
-            const name = prompt("文件夹名称");
+            const name = document.getElementById('folderName').value.trim();
             if (!name) return;
             const path = window.SmartNASState.currentDirectory === "/" ? `/${name}` : `${window.SmartNASState.currentDirectory}/${name}`;
             const res = await fetch(`${API_BASE}/api/folders?path=${encodeURIComponent(path)}`, {
                 method: 'POST',
                 headers: { 'Authorization': `Bearer ${token}` }
             });
+            if (res.ok) closeModal('folderModal');
             showToast(res.ok ? "文件夹已创建" : "创建文件夹失败", !res.ok);
             fetchFileList();
         }

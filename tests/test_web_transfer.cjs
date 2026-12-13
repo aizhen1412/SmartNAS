@@ -24,6 +24,8 @@ test('special directory and file names are passed as data rather than inline Jav
     ctx.openFileMenu('a'.repeat(64), encodeURIComponent(name), false, {
         stopPropagation() {}, currentTarget: {getBoundingClientRect: () => ({bottom: 1, left: 1})}});
     assert.ok(element('actionMenu').innerHTML.includes('data-rename-hash='));
+    assert.equal(element('actionMenu').innerHTML.match(/<button/g).length, 2);
+    assert.ok(element('actionMenu').innerHTML.includes('移入回收站'));
     assert.ok(!element('actionMenu').innerHTML.includes('onclick="renameByHash('));
     let received;
     ctx.renameByHash = (hash, encoded) => { received = decodeURIComponent(encoded); };
@@ -206,4 +208,48 @@ test('download uses scoped ticket URL without buffering a Blob or leaking login 
     await ctx.openTransfer('file-hash', 'download');
     assert.equal(clicked, 'http://nas/download?hash=file-hash&ticket=scoped-ticket');
     assert.ok(!clicked.includes('login-secret'));
+});
+
+test('file previews stay inside the existing page', async () => {
+    let opened;
+    const ctx = vm.createContext({
+        document: {addEventListener() {}}, getAuthToken: () => 'login',
+        openPreviewDialog: hash => { opened = hash; },
+        window: {open: () => assert.fail('unexpected new tab')}
+    });
+    vm.runInContext(fs.readFileSync('web/js/operations.js', 'utf8'), ctx);
+    await ctx.previewByHash('test-hash');
+    assert.equal(opened, 'test-hash');
+});
+
+test('unsupported files never open a preview or display a toast', async () => {
+    const hash = 'a'.repeat(64);
+    const ctx = vm.createContext({window: {SmartNASState: {files: [{hash, name: 'table.xlsx'}]}}});
+    vm.runInContext(fs.readFileSync('web/js/preview.js', 'utf8'), ctx);
+    ctx.fetchPreviewInfo = async () => { throw new Error('should skip lookup'); };
+    await ctx.openPreviewDialog(hash);
+    ctx.window.SmartNASState.files = [];
+    ctx.fetchPreviewInfo = async () => ({name: 'archive.zip'});
+    await ctx.openPreviewDialog(hash);
+    assert.equal(ctx.previewTag('PHOTO.JPG'), 'img');
+    assert.equal(ctx.previewTag('report.xlsx'), '');
+});
+
+test('photo cache evicts by size and count and picks screen-sized variants', () => {
+    const ctx = vm.createContext({innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1});
+    vm.runInContext(fs.readFileSync('web/js/preview.js', 'utf8'), ctx);
+    assert.equal(ctx.photoEdge(), 1440);
+    ctx.devicePixelRatio = 2;
+    assert.equal(ctx.photoEdge(), 2048);
+    assert.equal(ctx.directPhoto({name:'animation.GIF'}), true);
+    assert.equal(ctx.directPhoto({name:'small.jpg', rawSize: 45000}), true);
+    assert.equal(ctx.directPhoto({name:'large.jpg', rawSize: 15785762}), false);
+    const cache = vm.runInContext('photoCache', ctx);
+    for (let i = 0; i < 13; i++) ctx.rememberPhoto(i, {size: 500});
+    assert.equal(cache.size, 12);
+    assert.equal(cache.has(0), false);
+    ctx.rememberPhoto('large', {size: 16 * 1024 * 1024});
+    assert.equal(cache.size, 1);
+    ctx.rememberPhoto('excess', {size: 17 * 1024 * 1024});
+    assert.equal(cache.size, 0);
 });

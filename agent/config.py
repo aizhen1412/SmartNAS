@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = Path(os.getenv("SMARTNAS_CONFIG", PROJECT_ROOT / "config/config.json")).resolve()
@@ -34,6 +35,21 @@ DEEPSEEK_API_KEY = os.getenv("SMARTNAS_DEEPSEEK_API_KEY") or os.getenv("DEEPSEEK
 DEEPSEEK_API_BASE = _value("deepseek_api_base", "SMARTNAS_DEEPSEEK_API_BASE", "https://api.deepseek.com").rstrip("/")
 DEEPSEEK_MODEL = _value("deepseek_model", "SMARTNAS_DEEPSEEK_MODEL", "deepseek-chat")
 DEEPSEEK_TIMEOUT = _value("deepseek_timeout", "SMARTNAS_DEEPSEEK_TIMEOUT", 60, float)
+LLM_PROVIDER = CONFIG.get("llm_provider", "deepseek")
+if LLM_PROVIDER == "qwen-local":
+    LLM_API_BASE = CONFIG["qwen_api_base"].rstrip("/")
+    endpoint = urlsplit(LLM_API_BASE)
+    if (endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or
+            not endpoint.port or endpoint.netloc != f"127.0.0.1:{endpoint.port}" or
+            endpoint.path != "/v1" or endpoint.query or endpoint.fragment):
+        raise ValueError("本地千问只允许 http://127.0.0.1:端口/v1")
+    LLM_MODEL = CONFIG["qwen_model"]
+    LLM_TIMEOUT = float(CONFIG.get("qwen_timeout", 300))
+elif LLM_PROVIDER == "deepseek":
+    LLM_API_BASE, LLM_MODEL, LLM_TIMEOUT = DEEPSEEK_API_BASE, DEEPSEEK_MODEL, DEEPSEEK_TIMEOUT
+else:
+    raise ValueError(f"不支持的模型服务 {LLM_PROVIDER!r}")
+
 GENERATION_TEMPERATURE = _value("generation_temperature", "SMARTNAS_GENERATION_TEMPERATURE", 0.7, float)
 GENERATION_TOP_P = _value("generation_top_p", "SMARTNAS_GENERATION_TOP_P", 0.8, float)
 
