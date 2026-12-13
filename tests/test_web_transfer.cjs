@@ -253,3 +253,59 @@ test('photo cache evicts by size and count and picks screen-sized variants', () 
     ctx.rememberPhoto('excess', {size: 17 * 1024 * 1024});
     assert.equal(cache.size, 0);
 });
+
+function batchContext() {
+    const nodes = {};
+    const element = id => nodes[id] ??= {
+        items: [], append(item) { this.items.push(item); }, replaceChildren() { this.items = []; }
+    };
+    const summaries = [], messages = [];
+    const ctx = uploadContext({
+        window: {SmartNASState: {currentDirectory: '/photos'}},
+        document: {getElementById: element, createElement: () => ({})},
+        getAuthToken: () => 'user', fetchFileList() {}, refreshUsage() {},
+        startSummarizeByHash: hash => summaries.push(hash), showToast: msg => messages.push(msg)
+    });
+    return {ctx, element, summaries, messages};
+}
+
+test('multi-select snapshots the folder, continues after failure and retries only failed files', async () => {
+    const {ctx, element, summaries} = batchContext();
+    const input = {value:'a', files:['a','b','c','copy'].map(name => ({name}))};
+    const sent = [];
+    ctx.uploadOne = async (file, directory, token, signal) => {
+        assert.equal(directory, '/photos');
+        assert.equal(token, 'user');
+        assert.equal(signal.aborted, false);
+        sent.push(file.name);
+        ctx.window.SmartNASState.currentDirectory = '/elsewhere';
+        if (file.name === 'b' && sent.length === 2) throw new Error('offline');
+        return {hash:file.name === 'copy' ? 'a' : file.name, exists:file.name === 'copy', needsSummary:true};
+    };
+    await ctx.uploadFile(input);
+    assert.equal(input.value, '');
+    assert.deepEqual(sent, ['a','b','c','copy']);
+    assert.deepEqual(summaries, ['a','c']);
+    assert.match(element('upload-errors').items[0].textContent, /b.*offline/);
+    assert.equal(element('uploadButton').disabled, false);
+    await element('upload-retry').onclick();
+    assert.deepEqual(sent, ['a','b','c','copy','b']);
+    assert.equal(element('upload-issues').hidden, true);
+    assert.equal(element('upload-retry').onclick, null);
+});
+
+test('cancelling a batch stops the current file and preserves completed items on retry', async () => {
+    const {ctx, element} = batchContext();
+    const sent = [];
+    ctx.uploadOne = async (file, directory, token, signal) => {
+        sent.push(file.name);
+        if (sent.length === 2) ctx.cancelUpload();
+        signal.throwIfAborted();
+        return {hash:file.name};
+    };
+    await ctx.uploadFile({files:['a','b','c'].map(name => ({name}))});
+    assert.deepEqual(sent, ['a','b']);
+    assert.equal(element('upload-progress').hidden, true);
+    await element('upload-retry').onclick();
+    assert.deepEqual(sent, ['a','b','b','c']);
+});

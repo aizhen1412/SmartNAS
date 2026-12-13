@@ -193,8 +193,8 @@
                     <div class="path"><h1 id="breadcrumb">全部文件</h1><span id="statFiles">0</span></div>
                     <div class="library-actions">
                         <button class="ghost-btn" onclick="newFolder()" title="新建文件夹"><i class="fas fa-folder-plus"></i><span>新建文件夹</span></button>
-                        <button class="primary-btn" onclick="selectUpload()"><i class="fas fa-arrow-up-from-bracket"></i>上传文件</button>
-                        <input type="file" id="fileInput" hidden onchange="uploadFile(this)">
+                        <button id="uploadButton" class="primary-btn" title="可一次选择多个文件" onclick="selectUpload()"><i class="fas fa-arrow-up-from-bracket"></i>上传文件</button>
+                        <input type="file" id="fileInput" multiple hidden onchange="uploadFile(this)">
                     </div>
                 </div>
                 <div class="toolbar">
@@ -224,7 +224,23 @@
                         </div>
                     </div>
                 </div>
-                <div id="upload-progress" hidden><span id="upload-status"></span><button onclick="cancelUpload()">取消上传</button></div>
+                <section id="upload-progress" hidden aria-label="文件上传">
+                    <div class="upload-line">
+                        <strong id="upload-count"></strong>
+                        <span id="upload-name" aria-live="polite"></span>
+                        <button id="upload-cancel" onclick="cancelUpload()">取消上传</button>
+                    </div>
+                    <progress id="upload-meter" aria-label="当前文件上传进度" max="100" value="0"></progress>
+                    <div id="upload-status"></div>
+                </section>
+                <section id="upload-issues" hidden aria-label="未完成的上传">
+                    <div class="upload-line">
+                        <strong id="upload-result" role="status"></strong>
+                        <button id="upload-retry">重试未完成项</button>
+                        <button class="icon-btn" title="关闭" aria-label="关闭上传结果" onclick="clearUploadIssues()"><i class="fas fa-xmark"></i></button>
+                    </div>
+                    <ul id="upload-errors"></ul>
+                </section>
                 <div class="file-scroll">
                     <div id="file-list"></div>
                     <div id="file-pagination"></div>

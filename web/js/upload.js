@@ -84,20 +84,115 @@
             }
         }
 
-        async function uploadFile(input) {
-            const token = getAuthToken();
-            if (!token) { showToast('请先登录', true); return; }
-            if (activeUpload) { showToast('请先完成或取消当前上传', true); return; }
-            const file = input.files[0];
-            if (!file) return;
-            const controller = new AbortController();
-            activeUpload = controller;
-            const signal = controller.signal;
-            input.disabled = true;
+        function uploadFile(input) {
+            const files = Array.from(input.files);
+            input.value = '';
+            return uploadBatch(files, window.SmartNASState.currentDirectory, getAuthToken());
+        }
+
+        function clearUploadIssues() {
+            document.getElementById('upload-issues').hidden = true;
+            document.getElementById('upload-retry').onclick = null;
+            document.getElementById('upload-errors').replaceChildren();
+        }
+
+        function showUploadIssues(pending, errors, directory, token, result) {
+            const list = document.getElementById('upload-errors');
+            document.getElementById('upload-result').textContent = result;
+            for (const reason of errors) {
+                const entry = document.createElement('li');
+                entry.textContent = reason;
+                list.append(entry);
+            }
+            const retry = document.getElementById('upload-retry');
+            retry.title = '上传到 ' + directory;
+            retry.onclick = () => uploadBatch(pending, directory, token);
+            document.getElementById('upload-issues').hidden = false;
+        }
+
+        // Keep a single file in flight. Its chunks already use the available
+        // connections. The destination and login belong to the whole selection.
+        async function uploadBatch(files, directory, token) {
+            if (!files.length) return;
+            if (!token || token !== getAuthToken()) return showToast('请登录后重新选择文件', true);
+            if (activeUpload) return showToast('请先完成或取消当前上传', true);
+            const batch = new AbortController();
+            activeUpload = batch;
+            const button = document.getElementById('uploadButton');
             const panel = document.getElementById('upload-progress');
+            const count = document.getElementById('upload-count');
+            const name = document.getElementById('upload-name');
             const label = document.getElementById('upload-status');
+            const meter = document.getElementById('upload-meter');
+            const cancel = document.getElementById('upload-cancel');
+            const status = (text, progress = 0) => {
+                label.textContent = text;
+                meter.value = progress;
+            };
+            const multiple = files.length > 1;
+            const pending = [], errors = [];
+            const summaries = new Set();
+            let uploaded = 0, existing = 0, lastRefresh = performance.now(), singleMessage;
+            clearUploadIssues();
+            button.disabled = true;
+            cancel.textContent = multiple ? '取消全部' : '取消上传';
             panel.hidden = false;
-            const status = text => { label.textContent = text; };
+            try {
+                for (const [index, file] of files.entries()) {
+                    if (batch.signal.aborted || token !== getAuthToken()) {
+                        pending.push(...files.slice(index));
+                        errors.push('剩余文件未上传，请检查登录状态后重试。');
+                        break;
+                    }
+                    count.textContent = multiple ? (index + 1) + ' / ' + files.length : '上传';
+                    name.textContent = file.name;
+                    name.title = file.name + ' → ' + directory;
+                    status('正在校验文件…');
+                    let result;
+                    try {
+                        result = await uploadOne(file, directory, token, batch.signal, status);
+                    } catch (error) {
+                        if (batch.signal.aborted) {
+                            pending.push(...files.slice(index));
+                            errors.push('已取消剩余上传。已开始的服务器合并可能仍会完成，重试时将自动检查。');
+                            break;
+                        }
+                        pending.push(file);
+                        errors.push(file.name + ' · ' + error.message);
+                        continue;
+                    }
+                    if (result.exists) existing++;
+                    else uploaded++;
+                    singleMessage = result.message;
+                    if (token === getAuthToken() && result.needsSummary && !summaries.has(result.hash)) {
+                        summaries.add(result.hash);
+                        startSummarizeByHash(result.hash, {silent: true});
+                    }
+                    if (index + 1 < files.length && performance.now() - lastRefresh > 1500) {
+                        fetchFileList();
+                        lastRefresh = performance.now();
+                    }
+                }
+            } finally {
+                activeUpload = null;
+                button.disabled = false;
+                panel.hidden = true;
+                fetchFileList();
+                refreshUsage();
+            }
+            const summary = '已上传 ' + uploaded + ' 个' + (existing ? ' · 已存在 ' + existing + ' 个' : '');
+            if (pending.length) {
+                showUploadIssues(pending, errors, directory, token, summary + ' · 未完成 ' + pending.length + ' 个');
+            } else {
+                showToast(multiple ? summary : singleMessage);
+            }
+        }
+
+        async function uploadOne(file, directory, token, batchSignal, status) {
+            const controller = new AbortController();
+            const signal = controller.signal;
+            const stop = () => controller.abort();
+            batchSignal.addEventListener('abort', stop, {once: true});
             const concurrency = Math.max(1, Math.min(6, runtimeConfig.uploadConcurrency));
             // Balance medium files across the available connections, keeping
             // the configured chunk size for large transfers and short files.
@@ -106,7 +201,6 @@
                 ? Math.min(runtimeConfig.uploadChunkSize, Math.ceil(file.size / concurrency / mib) * mib)
                 : runtimeConfig.uploadChunkSize;
             const total = Math.ceil(file.size / chunkSize);
-            const directory = window.SmartNASState.currentDirectory;
             const auth = {Authorization: `Bearer ${token}`};
             let workers = [];
             const began = performance.now();
@@ -130,7 +224,7 @@
                     const speed = seconds > 0.1 ? (bytes - resumedBytes) / seconds / 1048576 : 0;
                     const pct = Math.min(99, Math.floor(bytes / Math.max(file.size, 1) * 100));
                     status(`上传 ${pct}% · ${(bytes / mib).toFixed(1)} / ${(file.size / mib).toFixed(1)} MiB` +
-                        (speed > 0 ? ` · ${speed.toFixed(2)} MiB/s` : '') + (bytes === file.size ? ' · 等待服务器确认' : ''));
+                        (speed > 0 ? ` · ${speed.toFixed(2)} MiB/s` : '') + (bytes === file.size ? ' · 等待服务器确认' : ''), pct);
                 };
                 const worker = async () => {
                     while (next < missing.length) {
@@ -153,7 +247,7 @@
                 workers = Array.from({length: Math.min(concurrency, missing.length)}, worker);
                 await Promise.all(workers);
                 const sent = performance.now();
-                status('合并、校验并提交…');
+                status('合并、校验并提交…', 99);
                 const committed = await uploadRequest(`${API_BASE}/api/upload/merge`, {
                     method: 'POST', signal,
                     headers: {...auth, 'File-Name': encodeURIComponent(file.name), 'File-Hash': hash,
@@ -162,23 +256,18 @@
                 const ended = performance.now();
                 const elapsed = (ended - began) / 1000;
                 const speed = (file.size - resumedBytes) / mib / Math.max(0.001, (sent - started) / 1000);
-                showToast(init.status === 'exists' ? '秒传完成' :
-                    `上传完成 · ${elapsed.toFixed(1)} 秒` + (speed > 0 ? ` · ${speed.toFixed(2)} MiB/s` : ''));
+                const exists = init.status === 'exists';
+                const message = exists ? '相同内容已存在' :
+                    `上传完成 · ${elapsed.toFixed(1)} 秒` + (speed > 0 ? ` · ${speed.toFixed(2)} MiB/s` : '');
                 console.info('SmartNAS 上传耗时 (ms)', {prepare: Math.round(started - began),
                     transfer: Math.round(sent - started), commit: Math.round(ended - sent)});
-                fetchFileList();
-                refreshUsage();
-                if (committed.needsSummary !== false && isSummarizableFile(file.name)) startSummarizeByHash(hash, {silent: true});
+                return {hash, exists, message, needsSummary: committed.needsSummary !== false && isSummarizableFile(file.name)};
             } catch (error) {
-                const cancelled = signal.aborted;
                 controller.abort();
                 await Promise.allSettled(workers);
-                showToast(cancelled ? '上传已取消；重选同一文件可续传，已开始的服务端提交可能仍会完成' : `上传失败：${error.message}`, !cancelled);
+                throw error;
             } finally {
-                activeUpload = null;
-                input.disabled = false;
-                input.value = '';
-                panel.hidden = true;
+                batchSignal.removeEventListener('abort', stop);
             }
         }
 
